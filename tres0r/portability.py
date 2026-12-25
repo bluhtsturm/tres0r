@@ -41,6 +41,23 @@ def _escaped_bytes(name: str) -> bool:
     return any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name)
 
 
+def printable(text: str) -> str:
+    """Namen für die Anzeige im Terminal: Steuerzeichen als ``\\x1b`` ausgeschrieben.
+
+    Dateinamen dürfen unter Linux Escape-Sequenzen und Zeilenumbrüche enthalten. Aus einem
+    fremden Container ungefiltert ausgegeben, löschten sie den Bildschirm, änderten den
+    Fenstertitel oder täuschten Meldungen vor ("…\\nSignatur gültig: …").
+    """
+    if text.isprintable():
+        return text
+    return "".join(f"\\x{ord(ch):02x}" if unicodedata.category(ch) == "Cc" else ch for ch in text)
+
+
+def printable_lines(text: str) -> str:
+    """Wie ``printable``, aber Zeilenumbrüche bleiben – für fertige, mehrzeilige Meldungen."""
+    return "\n".join(printable(line) for line in text.split("\n"))
+
+
 @dataclass(frozen=True)
 class Issue:
     path: str

@@ -227,3 +227,82 @@ def test_confirm_recovery(monkeypatch, capsys):
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": next(answers))
     with pytest.raises(Cancelled):
         cli._confirm_recovery(phrase)
+
+
+# --- Anteile gibt es nur einmal --------------------------------------------------
+def _shares_pack(tmp_path, name, *extra):
+    return main(["pack", str(tmp_path / "x"), "-o", str(tmp_path / name), "--no-password", "--shares", "2/3",
+                 "--shares-dir", str(tmp_path / "anteile"), *extra])
+
+
+def test_existing_share_files_are_noticed_before_packing(tmp_path, capsys, pwfile):
+    """Fund: Lagen im Ordner schon Anteile, wurde der Container trotzdem angelegt und erst das
+    Speichern scheiterte – ohne Passwort war er damit für immer verschlossen (und mit --force
+    der alte Container überschrieben)."""
+    (tmp_path / "x").write_text("x")
+    assert _shares_pack(tmp_path, "a.tres0r") == 0
+    before = (tmp_path / "a.tres0r").read_bytes()
+    capsys.readouterr()
+    assert _shares_pack(tmp_path, "a.tres0r", "--force") == 1 and _shares_pack(tmp_path, "b.tres0r") == 1
+    assert "existiert bereits" in capsys.readouterr().err
+    assert (tmp_path / "a.tres0r").read_bytes() == before and not (tmp_path / "b.tres0r").exists()
+    assert main(["encrypt", str(tmp_path / "x"), "-o", str(tmp_path / "c.tres0r"), "--no-password", "--shares", "2/3",
+                 "--shares-dir", str(tmp_path / "anteile")]) == 1 and not (tmp_path / "c.tres0r").exists()
+    assert main(["pack", str(tmp_path / "x"), "-o", str(tmp_path / "d.tres0r"), "--password-file", pwfile,
+                 "--offline"]) == 0
+    slots = (tmp_path / "d.tres0r").read_bytes()
+    assert main(["keys", "add-shares", str(tmp_path / "d.tres0r"), "2/3", "--password-file", pwfile,
+                 "--shares-dir", str(tmp_path / "anteile")]) == 1
+    assert (tmp_path / "d.tres0r").read_bytes() == slots
+
+
+def test_shares_are_shown_when_saving_fails(tmp_path, capsys, monkeypatch):
+    """Scheitert das Speichern trotz Vorprüfung (Datenträger voll), stehen sie auf dem Bildschirm."""
+    import re
+
+    (tmp_path / "x").write_text("x")
+
+    def full(path, data):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(keys, "_write_new", full)
+    assert _shares_pack(tmp_path, "a.tres0r") == 1
+    err = capsys.readouterr().err
+    shares = re.findall(r"tres0r-teil-\S+", err)
+    assert len(shares) == 3 and "bitte jetzt notieren" in err
+    assert main(["verify", str(tmp_path / "a.tres0r"), "--share", shares[0], "--share", shares[2]]) == 0
+
+
+# --- Namen aus fremden Containern ------------------------------------------------
+@pytest.mark.skipif(os.name != "posix", reason="solche Namen gibt es unter Windows nicht")
+def test_control_characters_in_names_are_shown_not_sent(tmp_path, capsys, pwfile):
+    """Fund: Dateinamen gingen ungefiltert ans Terminal – ein fremder Container konnte den
+    Bildschirm löschen, den Fenstertitel ändern oder Meldungen vortäuschen."""
+    root = tmp_path / "P"
+    root.mkdir()
+    names = ["\x1b[2J\x1b]0;titel\x07", "a\nSignatur gültig: tres0r-sig-x", "c1\x9b31m", "Ümläut 日本 ✓"]
+    for name in names:
+        (root / name).write_text("x")
+    out, pw = str(tmp_path / "c.tres0r"), ["--password-file", pwfile]
+    texts = []
+    for argv in (["pack", str(root), "-o", out, "--offline", *pw], ["list", out, *pw],
+                 ["unpack", out, "-o", str(tmp_path / "z"), *pw], ["diff", out, str(root / "c1\x9b31m"), *pw],
+                 ["unpack", out, "-o", str(tmp_path / "z"), *pw]):
+        main(argv)
+        captured = capsys.readouterr()
+        texts.append(captured.out + captured.err)
+    everything = "".join(texts)
+    assert not set(everything) & {"\x1b", "\x07", "\x9b"} and "\nSignatur gültig: tres0r-sig-x" not in everything
+    assert "P/\\x1b[2J\\x1b]0;titel\\x07" in texts[1] and "Ümläut 日本 ✓" in texts[1]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Namen ohne gültiges UTF-8")
+def test_json_keeps_names_without_valid_utf8(tmp_path, pwfile):
+    """Fund: In --json stand "?" statt des Bytes – der Eintrag war daraus nicht mehr zu benennen."""
+    root = tmp_path / "P"
+    root.mkdir()
+    name = os.fsdecode(b"caf\xe9")
+    (root / name).write_text("x")
+    out = str(tmp_path / "c.tres0r")
+    assert _run(["pack", str(root), "-o", out, "--password-file", pwfile, "--offline", "-l", "schnell"]).returncode == 0
+    listed = _run(["list", out, "--password-file", pwfile, "--json"])
+    assert f"P/{name}" in [e["name"] for e in json.loads(listed.stdout)["entries"]]

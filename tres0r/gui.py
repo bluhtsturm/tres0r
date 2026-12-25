@@ -14,7 +14,6 @@ import fnmatch
 import os
 import sys
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -26,7 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTreeView, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import container, hwtoken, keys, passgen
+from . import container, frontend, hwtoken, keys, passgen
 from .errors import Cancelled, Tres0rError, WrongPassword
 from .kdf import LEVELS, calibrate
 from .progress import UNIT_ENTRIES, CancelToken, Monitor, ProgressEvent
@@ -452,10 +451,13 @@ class PackDialog(QDialog):
         if self.passwords.value() is None:
             return
         text = self.output.text().strip()
-        output = Path(text).expanduser()
+        try:
+            output = frontend.user_path(text)
+        except Tres0rError as e:
+            self.passwords.strength.setText(str(e) if text else "Bitte eine Zieldatei angeben.")
+            return
         parent = output.parent if str(output.parent) else Path(".")
-        problem = ("Bitte eine Zieldatei angeben." if not text
-                   else f"{text} ist ein Ordner – bitte einen Dateinamen angeben." if output.is_dir()
+        problem = (f"{text} ist ein Ordner – bitte einen Dateinamen angeben." if output.is_dir()
                    else f"Zielordner {parent} existiert nicht." if not parent.is_dir()
                    else f"{text} existiert bereits." if container.volumes.exists(output) else None)
         if problem:
@@ -624,7 +626,7 @@ class BrowseWindow(QWidget):
             if entry.kind != "ordner":
                 item.setText(1, _size(entry.size))
             if entry.mtime:
-                item.setText(2, datetime.fromtimestamp(entry.mtime).strftime("%Y-%m-%d %H:%M"))
+                item.setText(2, frontend.timestamp(entry.mtime))
             if entry.segment:
                 item.setText(3, str(entry.segment))
         self.tree.expandToDepth(0)
@@ -727,9 +729,9 @@ class KeysDialog(QDialog):
         keyfile = None
         if dialog.keyfile.text().strip():
             try:
-                keyfile = keys.keyfile_secret(Path(dialog.keyfile.text().strip()).expanduser())
-            except OSError as e:
-                self.main.show_error(f"Keyfile nicht lesbar: {e.strerror or e}")
+                keyfile = keys.keyfile_secret(frontend.user_path(dialog.keyfile.text()))
+            except (OSError, Tres0rError) as e:
+                self.main.show_error(f"Keyfile nicht lesbar: {describe_error(e)}")
                 return None
         return {"password": dialog.passwords.value(), "keyfile": keyfile,
                 "fido2": self.main.token_provider() if dialog.fido2.isChecked() else None}
@@ -1098,15 +1100,15 @@ class MainWindow(QMainWindow):
     # -- Auswahl --------------------------------------------------------------
     def select(self, path: Path) -> None:
         self.selected, self.info = path, None
-        if path.is_file():
+        if os.path.isfile(path):  # nicht Path.is_file(): wirft ohne Suchrecht im Ordner
             try:
                 self.info = container.inspect(path)
             except (Tres0rError, OSError):
                 self.info = None
         self.title.setText(path.name)
         if self.info is None:
-            kind = "Ordner" if path.is_dir() else "Datei"
-            size = "" if path.is_dir() else f"\nGröße: {_size(path.stat().st_size)}" if path.exists() else ""
+            kind, bytes_ = frontend.describe_path(path)
+            size = "" if bytes_ is None else f"\nGröße: {_size(bytes_)}"
             self.details.setText(f"{kind}{size}\n\nPacken mit {_shortcut_text('Ctrl+P')} – oder in das Fenster "
                                  f"ziehen. Hilfe: {self.help_keys}")
         else:
@@ -1172,9 +1174,9 @@ class MainWindow(QMainWindow):
         keyfiles = []
         if dialog.keyfile.text().strip():
             try:
-                keyfiles = [keys.keyfile_secret(Path(dialog.keyfile.text().strip()).expanduser())]
-            except OSError as e:
-                self.show_error(f"Keyfile nicht lesbar: {e.strerror or e}")
+                keyfiles = [keys.keyfile_secret(frontend.user_path(dialog.keyfile.text()))]
+            except (OSError, Tres0rError) as e:
+                self.show_error(f"Keyfile nicht lesbar: {describe_error(e)}")
                 return None
         password = dialog.password.text()
         return keys.Credentials(passwords=[password] if password else [], keyfiles=keyfiles,
@@ -1184,13 +1186,16 @@ class MainWindow(QMainWindow):
         sources = sources if isinstance(sources, list) else ([self.selected] if self.selected else [])
         if not sources:
             return
+        if not all(source.name for source in sources):  # "/" bzw. "C:\\"
+            self.show_error("Ein ganzes Laufwerk hat keinen Namen – bitte einen Ordner darin wählen.")
+            return
         dialog = PackDialog(self, sources)
         while True:  # „Trotzdem verwenden? – Nein“ führt zurück in den Dialog, die Eingaben bleiben
             if not self.run_dialog(dialog):
                 return
             if self.acceptable_password(dialog.passwords):
                 break
-        password, output = dialog.passwords.value(), Path(dialog.output.text()).expanduser()
+        password, output = dialog.passwords.value(), frontend.user_path(dialog.output.text())  # wie geprüft
         level, compress = dialog.level.currentData(), dialog.compress.isChecked()
         fido2 = self.token_provider() if dialog.fido2.isChecked() else None
 

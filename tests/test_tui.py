@@ -2,6 +2,7 @@ import asyncio
 import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1027,3 +1028,56 @@ def test_recovery_phrase_wraps_only_between_words(tmp_path):
         assert [word for line in lines for word in line.split()] == ["Phrase:"] + phrase.split("-")
     run(scenario, tmp_path, size=(80, 24))
 
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Symlinks, Steuerzeichen in Namen")
+def test_moving_over_a_broken_symlink(tmp_path):
+    """Fund: Kam der Cursor im Dateibaum auf einen Symlink ohne Ziel (oder eine inzwischen
+    gelöschte Datei), stürzte die ganze TUI ab."""
+    (tmp_path / "a").symlink_to("gibtsnicht")
+    (tmp_path / "b\x1b]0;titel\x07").write_text("b")
+    (tmp_path / "c").write_text("c")
+
+    async def scenario(app, pilot):
+        await until(pilot, lambda: len(app.screen.query_one("#files", Tree).root.children) == 3)
+        app.screen.query_one("#files", Tree).focus()
+        await pilot.press("down")
+        await until(pilot, lambda: "Symlink ohne Ziel" in text(app, "#details"))
+        (tmp_path / "c").unlink()
+        await pilot.press("down", "down")
+        await until(pilot, lambda: "nicht mehr vorhanden" in text(app, "#details"))
+        assert "\x1b" not in _screen_text(app) and "b\\x1b]0;titel\\x07" in _screen_text(app)
+    run(scenario, tmp_path)
+
+
+def _screen_text(app) -> str:
+    return "\n".join("".join(segment.text for segment in strip) for strip in app.screen._compositor.render_strips())
+
+
+def test_odd_input_does_not_end_the_app(tmp_path):
+    """Funde: "~unbekannt/…" als Pfad, ein Zeitstempel nach dem Jahr 9999 (unter Windows: vor 1970)
+    und das Packen von "/" beendeten die TUI mit einer Ausnahme."""
+    (tmp_path / "x").write_text("x")
+
+    async def scenario(app, pilot):
+        app.select(Path(tmp_path.anchor))
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, tui.MainScreen)
+        entries = [container.Entry(f"P/{n}\x1b[2J", 1, "datei", mtime=t)
+                   for n, t in (("a", 300_000_000_000), ("b", 10**18), ("c", -(10**11)))]
+        app.push_screen(tui.BrowseScreen(tmp_path / "c.tres0r", keys.Credentials(), entries))
+        await showing(app, pilot, tui.BrowseScreen)
+        await pilot.press("down", "space")
+        for name in "abc":
+            await pilot.press("down")
+            await until(pilot, lambda: f"P/{name}\\x1b[2J" in text(app, "#entry") and "Geändert" in text(app, "#entry"))
+        assert "\x1b" not in _screen_text(app)
+        if os.name == "posix":  # Windows rät einen Benutzerordner
+            app.push_screen(tui.PathScreen("Wohin?", tmp_path))
+            await showing(app, pilot, tui.PathScreen)
+            app.screen.query_one("#path", Input).value = "~gibtsnicht/ziel"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, tui.PathScreen)  # Meldung statt Absturz, Eingabe bleibt
+    run(scenario, tmp_path)

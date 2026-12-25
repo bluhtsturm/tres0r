@@ -52,6 +52,7 @@ from .errors import (
     WrongPassword,
 )
 from .exclude import ExcludeRules
+from .portability import printable, printable_lines
 from .progress import UNIT_ENTRIES, Monitor, ProgressEvent
 from . import kdf
 from .kdf import DEFAULT_LEVEL, LEVEL_HINTS, LEVELS, derive_key
@@ -157,7 +158,8 @@ def render_progress(event: ProgressEvent, width: int) -> str:
     if event.item and not event.finished:
         room = width - len(line) - 4
         if room >= 8:
-            item = event.item if len(event.item) <= room else "…" + event.item[-(room - 1):]
+            item = printable(event.item)
+            item = item if len(item) <= room else "…" + item[-(room - 1):]
             line += " · " + item
     return line[: max(10, width - 1)]
 
@@ -191,6 +193,13 @@ class _ProgressLine(Monitor):
         self._shown = False
 
 
+def _to_json(data: dict) -> str:
+    """JSON mit lesbaren Umlauten. Namen ohne gültiges UTF-8 (einzelne Surrogate) würden bei der
+    Ausgabe zu "?" – als \\udcXX bleiben sie erhalten, wie im Inhaltsverzeichnis."""
+    return re.sub("[\x7f-\x9f\ud800-\udfff]", lambda m: f"\\u{ord(m[0]):04x}",
+                  json.dumps(data, ensure_ascii=False, indent=2))
+
+
 class Ui:
     """Bündelt alle Ausgaben eines Befehls.
 
@@ -207,16 +216,16 @@ class Ui:
 
     def out(self, text: object = "") -> None:
         if not self.json:
-            print(text, flush=True)
+            print(printable_lines(str(text)), flush=True)
 
     def status(self, text: str = "") -> None:
         if not self.json:
-            _eprint(text)
+            _eprint(printable_lines(text))
 
     def warn(self, text: str) -> None:
         self.warnings.append(text)
         if not self.json:
-            _eprint(f"Warnung: {text}")
+            _eprint(f"Warnung: {printable_lines(text)}")
 
     def progress(self, label: str) -> _ProgressLine | None:
         self.end_progress()
@@ -317,7 +326,7 @@ def _credentials(args: argparse.Namespace, info: container.ContainerInfo | None 
     keyfiles = [keys.keyfile_secret(path) for path in (getattr(args, "keyfile", None) or [])]
     shares = [shamir.parse_share(text) for text in (getattr(args, "share", None) or [])]
     for path in getattr(args, "shares_file", None) or []:
-        shares += [shamir.parse_share(line) for line in Path(path).read_text(encoding="utf-8").splitlines()
+        shares += [shamir.parse_share(line) for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
                    if line.strip() and not line.strip().startswith("#")]
     fido2 = _fido2_provider() if getattr(args, "fido2", False) else None
     if args.password_file:
@@ -520,8 +529,28 @@ def _parse_threshold(text: str | None) -> tuple[int, int] | None:
     return k, n
 
 
+def _share_file(folder: Path, x: int, n: int) -> Path:
+    return folder / f"anteil-{x}-von-{n}.txt"
+
+
+def _check_shares_dir(ui: Ui, threshold: tuple[int, int] | None, directory: str | None) -> None:
+    """Vor dem Verschlüsseln: Lassen sich die Anteile dort ablegen? Es gibt sie nur einmal –
+    scheiterte erst das Speichern danach, wären sie verloren und der Container womöglich
+    für immer verschlossen."""
+    if not threshold or not directory or ui.json:
+        return
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    for x in range(1, threshold[1] + 1):
+        file = _share_file(folder, x, threshold[1])
+        if os.path.lexists(file):
+            raise Tres0rError(f"{file} existiert bereits (Anteile eines anderen Containers?) – bitte für "
+                              "--shares-dir einen anderen Ordner angeben. Nichts wurde verändert.")
+
+
 def _deliver_shares(ui: Ui, shares: list, directory: str | None, yes: bool) -> None:
-    """Anteile ausgeben: JSON, als Dateien oder einmalig auf dem Bildschirm."""
+    """Anteile ausgeben: JSON, als Dateien oder einmalig auf dem Bildschirm. Direkt nach dem
+    Anlegen aufrufen, vor jeder anderen Ausgabe (die z. B. an "| head" scheitern kann)."""
     if not shares:
         return
     if ui.json:
@@ -529,21 +558,33 @@ def _deliver_shares(ui: Ui, shares: list, directory: str | None, yes: bool) -> N
         return
     if directory:
         folder = Path(directory)
-        folder.mkdir(parents=True, exist_ok=True)
-        for share in shares:
-            keys._write_new(folder / f"anteil-{share.x}-von-{share.n}.txt",
-                            f"# tres0r – {share.label}\n# An genau eine Person/einen Ort geben.\n{share.text()}\n".encode())
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for share in shares:
+                keys._write_new(_share_file(folder, share.x, share.n),
+                                f"# tres0r – {share.label}\n# An genau eine Person/einen Ort geben.\n{share.text()}\n".encode())
+        except (OSError, Tres0rError) as e:  # trotz Vorprüfung, z. B. Datenträger voll: anzeigen statt verlieren
+            for line in _share_lines(shares):
+                _eprint(line)
+            raise Tres0rError(f"Der Container ist fertig, aber die Anteile ließen sich nicht in {folder} speichern "
+                              f"({e}). Es gibt sie nur einmal – sie stehen oben, bitte jetzt notieren.") from None
         ui.status(f"{len(shares)} Anteile in {folder}/ abgelegt (Rechte 0600) – jetzt einzeln verteilen, "
                   "dann die Dateien dort löschen.")
         return
-    lines = ["", f"  Schwellwert-Anteile: je {shares[0].k} von {shares[0].n} öffnen den Container.",
-             "  Jeden Anteil an eine andere Person/einen anderen Ort geben:", ""]
-    lines += [f"  {share.label}:\n    {share.text()}" for share in shares] + [""]
+    lines = _share_lines(shares)
     if _Terminal.interactive() and not yes:
-        _show_then_hide("\n".join(lines).split("\n"))
+        _show_then_hide(lines)
     else:
         for line in lines:
             _eprint(line)
+
+
+def _share_lines(shares: list) -> list[str]:
+    lines = ["", f"  Schwellwert-Anteile: je {shares[0].k} von {shares[0].n} öffnen den Container.",
+             "  Jeden Anteil an eine andere Person/einen anderen Ort geben:", ""]
+    for share in shares:
+        lines += [f"  {share.label}:", f"    {share.text()}"]
+    return lines + [""]
 
 
 def _recipients(args: argparse.Namespace) -> list:
@@ -583,6 +624,7 @@ def _key_setup(args: argparse.Namespace, ui: Ui) -> dict:
     recipients = _recipients(args)
     signing_key = _signing_key(args)
     threshold = _parse_threshold(args.shares)
+    _check_shares_dir(ui, threshold, args.shares_dir)
     if args.no_password and not recipients and not args.recovery and not threshold:
         raise Tres0rError("--no-password braucht mindestens einen Empfänger (-r/-R), --recovery oder --shares.")
     keyfile = keys.keyfile_secret(args.keyfile) if args.keyfile else None
@@ -625,7 +667,7 @@ def _report_issues(ui: Ui, issues: list[portability.Issue], limit: int = 10) -> 
     ui.warn(f"{len(issues)} Name(n) sind nicht auf allen Systemen gültig:")
     for issue in issues[:limit]:
         other = f" (mit {issue.other})" if issue.other else ""
-        ui.status(f"  {issue.path} - {issue.detail}{other}")
+        ui.status(printable(f"  {issue.path} - {issue.detail}{other}"))
     if len(issues) > limit:
         ui.status(f"  ... und {len(issues) - limit} weitere")
     ui.status("  Beim Entpacken unter Windows/macOS hilft 'tres0r unpack --rename'.")
@@ -653,7 +695,7 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
     ui.status(f"{plan.files} Dateien, {plan.dirs} Ordner, {fmt(plan.total_bytes)}{excluded}"
               f" -> Container höchstens ca. {fmt(estimate)}")
     for skipped in plan.skipped:
-        ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {skipped}")
+        ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {printable(skipped)}")
     _report_issues(ui, plan.issues)
     if args.strict_names and plan.issues:
         raise NameConflict("Abbruch wegen --strict-names (Details siehe oben).")
@@ -674,10 +716,10 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
                                   check_space=not args.no_space_check)
     finally:
         ui.end_progress()
+    _deliver_shares(ui, result.shares, args.shares_dir, args.yes)
     level = f", Stufe {args.level}" if setup["password"] is not None else ""
     shown = volumes.display_name(result.path) if split else str(result.path)
     ui.out(f"Erfolgreich gepackt: {shown}  ({fmt(result.size)}, {result.entries} Einträge{level})")
-    _deliver_shares(ui, result.shares, args.shares_dir, args.yes)
     ui.data.update(path=str(result.path), size=result.size, entries=result.entries,
                    level=args.level if setup["password"] is not None else None, compressed=args.compress,
                    padding=result.padding, excluded=result.excluded, skipped=result.skipped,
@@ -729,11 +771,11 @@ def cmd_unpack(args: argparse.Namespace, ui: Ui) -> int:
     if args.only and info is not None and info.has_index and not signers:
         ui.status("Hinweis: Mit --only werden nur die gelesenen Teile geprüft; vollständig prüft 'tres0r verify'.")
     for old, new in result.renamed:
-        ui.warn(f"umbenannt: {old} -> {new}")
+        ui.warn(f"umbenannt: {printable(old)} -> {printable(new)}")
     for warning in result.warnings:
-        ui.warn(warning)
+        ui.warn(printable(warning))
     for name in result.names:
-        ui.out(Path(args.output) / name)
+        ui.out(printable(str(Path(args.output) / name)))
     ui.data.update(dest=str(Path(args.output)), names=result.names, entries=result.entries,
                    renamed=[{"from": old, "to": new} for old, new in result.renamed])
     _report_signature(ui, result.signed, result.signer, bool(signers))
@@ -768,7 +810,7 @@ def cmd_list(args: argparse.Namespace, ui: Ui) -> int:
     entries = container.list_contents(args.container, creds)
     for entry in entries:
         size = fmt(entry.size) if entry.kind == "datei" else ""
-        ui.out(f"{entry.kind:<9} {size:>10}  {entry.name}")
+        ui.out(f"{entry.kind:<9} {size:>10}  {printable(entry.name)}")
     if info.has_index:
         ui.status("(aus dem Inhaltsverzeichnis - 'tres0r verify' prüft den ganzen Container)")
     if info.signed:
@@ -848,8 +890,8 @@ def cmd_diff(args: argparse.Namespace, ui: Ui) -> int:
         ui.end_progress()
     width = max((len(c.status) for c in result.changes), default=0)
     for change in result.changes:
-        detail = f"  ({change.detail})" if change.detail else ""
-        ui.out(f"{change.status:<{width}}  {change.name}{detail}")
+        detail = f"  ({printable(change.detail)})" if change.detail else ""
+        ui.out(f"{change.status:<{width}}  {printable(change.name)}{detail}")
     method = "Größe und Änderungszeit" if result.quick else f"SHA-256 ({result.hashed} Dateien gehasht)"
     summary = "keine Unterschiede" if result.identical else f"{len(result.changes)} Unterschied(e)"
     ui.status(f"{summary}, {result.unchanged} Einträge unverändert - verglichen per {method}.")
@@ -871,7 +913,7 @@ def cmd_append(args: argparse.Namespace, ui: Ui) -> int:
     plan = container.scan(args.files, exclude=_exclude_rules(args), ignore_files=not args.no_ignore_file,
                           output=args.container)
     for skipped in plan.skipped:
-        ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {skipped}")
+        ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {printable(skipped)}")
     _unlock_status(ui, info, args)
     try:
         result = container.append(args.container, plan, creds, compress=args.compress, sign_with=signing_key,
@@ -954,11 +996,11 @@ def cmd_salvage(args: argparse.Namespace, ui: Ui) -> int:
     finally:
         ui.end_progress()
     for note in result.notes:
-        ui.status(f"Hinweis: {note}")
+        ui.status(f"Hinweis: {printable(note)}")
     for old, new in result.renamed:
-        ui.warn(f"umbenannt: {old} -> {new}")
+        ui.warn(f"umbenannt: {printable(old)} -> {printable(new)}")
     for name, reason in result.damaged:
-        ui.warn(f"nicht zu retten: {name} ({reason})")
+        ui.warn(f"nicht zu retten: {printable(name)} ({printable(reason)})")
     method = "über das Inhaltsverzeichnis" if result.used_index else "der Reihe nach"
     ui.out(f"{len(result.recovered)} Einträge gerettet ({method}), {len(result.damaged)} verloren -> {args.output}")
     ui.data.update(dest=str(args.output), recovered=result.recovered, used_index=result.used_index,
@@ -1003,9 +1045,9 @@ def cmd_encrypt(args: argparse.Namespace, ui: Ui) -> int:
         ui.end_progress()
         if source is not sys.stdin.buffer:
             source.close()
+    _deliver_shares(ui, result.shares, args.shares_dir, args.yes)
     ui.status(f"{fmt(result.bytes)} verschlüsselt.")
     ui.data.update(input=args.input, output=args.output, bytes=result.bytes, compressed=args.compress)
-    _deliver_shares(ui, result.shares, args.shares_dir, args.yes)
     return EXIT_OK
 
 
@@ -1169,13 +1211,14 @@ def cmd_fido2(args: argparse.Namespace, ui: Ui) -> int:
 
 def cmd_keys_add_shares(args: argparse.Namespace, ui: Ui) -> int:
     k, n = _parse_threshold(args.threshold)
+    _check_shares_dir(ui, (k, n), args.shares_dir)
     info = container.inspect(args.container)
     creds = _credentials(args, info)
     _unlock_status(ui, info, args)
     index, shares = container.add_threshold(args.container, creds, k, n, check_space=not args.no_space_check)
+    _deliver_shares(ui, shares, args.shares_dir, args.yes)
     ui.out(f"hinzugefügt: [{index}] Schwellwert ({k} von {n} Anteilen)")
     ui.data.update(path=str(args.container), added=[index])
-    _deliver_shares(ui, shares, args.shares_dir, args.yes)
     return EXIT_OK
 
 
@@ -1777,6 +1820,7 @@ def _run(args: argparse.Namespace) -> int:
             type(error), str(error)
         )
         if not ui.json:
+            message = printable(message)  # Meldungen nennen Dateinamen aus dem Container
             _eprint(message if isinstance(error, (Cancelled, KeyboardInterrupt)) else f"Fehler: {message}")
 
     if ui.json:
@@ -1785,5 +1829,5 @@ def _run(args: argparse.Namespace) -> int:
             payload["warnings"] = ui.warnings
         if error is not None:
             payload["error"] = {"type": type(error).__name__, "message": message}
-        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+        print(_to_json(payload), flush=True)
     return code
