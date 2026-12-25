@@ -231,8 +231,10 @@ landet alles erst am Ende im Zielordner.
 
 ### `repair(container, credentials)`
 
-Nach einem unterbrochenen Anhängen einen gültigen Stand herstellen.
+Nach einem unterbrochenen Anhängen oder Ersetzen einen gültigen Stand herstellen.
 
+* Ersetzen eines Teilesatzes: abschließen, wenn der neue Container noch vollständig da ist,
+  sonst den alten zurückholen. ``credentials`` sind dafür nicht nötig (None).
 * Tabelle am Ende gültig: Anhängen war fertig geschrieben – abschließen.
 * Sonst mit Journal: auf den Stand davor zurücksetzen (nur wenn dieser nachweislich gilt).
 * Sonst: auf die letzte gültige Segmenttabelle kürzen.

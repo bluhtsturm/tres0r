@@ -681,11 +681,13 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
         output = Path(planned[0][1] + container.SUFFIX)
     else:
         raise Tres0rError("Bei mehreren Quellen bitte -o/--output angeben.")
-    container._check_target(output, overwrite=True)  # ein Ordner lässt sich auch mit --force nicht ersetzen
     split = volumes.parse_size(args.split) if args.split else None
-    taken = volumes.occupied_by(output) or next(iter(volumes.existing_parts(output) if split else ()), None)
-    if taken is not None and not args.force:
+    taken = volumes.occupied_by(output)
+    if taken is not None and not args.force and not taken.is_dir():
         raise Tres0rError(f"{taken} existiert bereits (--force zum Überschreiben).")
+    container._check_target(output, args.force, split=split)
+    if args.force and (finished := volumes.finish_swap(output)) is not None:
+        ui.status(finished[1])
     if args.compress:
         container.payload._require_zstd()
 
@@ -932,9 +934,11 @@ def cmd_append(args: argparse.Namespace, ui: Ui) -> int:
 
 
 def cmd_repair(args: argparse.Namespace, ui: Ui) -> int:
-    info = container.inspect(args.container)
-    creds = _credentials(args, info)
-    _unlock_status(ui, info, args)
+    creds = None
+    if not volumes.interrupted(Path(args.container)):  # ein Austausch geht ohne Passwort zu Ende
+        info = container.inspect(args.container)
+        creds = _credentials(args, info)
+        _unlock_status(ui, info, args)
     result = container.repair(args.container, creds)
     ui.out(result.action)
     ui.data.update(action=result.action, size=result.size)
@@ -1637,7 +1641,8 @@ def build_parser() -> argparse.ArgumentParser:
     meta.add_argument("--acls", action="store_true")
     p.set_defaults(func=cmd_append)
 
-    p = sub.add_parser("repair", parents=[common, unlock], help="nach unterbrochenem Anhängen gültigen Stand herstellen")
+    p = sub.add_parser("repair", parents=[common, unlock], 
+                       help="nach unterbrochenem Anhängen oder Ersetzen gültigen Stand herstellen")
     p.add_argument("container")
     p.set_defaults(func=cmd_repair)
 

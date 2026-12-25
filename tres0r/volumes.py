@@ -18,15 +18,18 @@ gelöscht wird nach denselben Belegen:
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 import re
 import tempfile
 from bisect import bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from .errors import FormatError, Tres0rError
 from .header import MAGIC
@@ -218,6 +221,8 @@ class VolumeReader(io.RawIOBase):
 def open_read(path: str | os.PathLike[str]) -> tuple:
     """Container zum Lesen öffnen – einzelne Datei oder Teilesatz: (Datei, Gesamtgröße)."""
     path = Path(path)
+    if interrupted(path):
+        raise FormatError(INTERRUPTED)
     base = base_of(path)
     if base is None:
         f = open(path, "rb")
@@ -248,10 +253,11 @@ def exists(path: str | os.PathLike[str]) -> bool:
 
 def part_filter(output: Path) -> Callable[[Path], bool]:
     """Erkennt, was zur Ausgabe selbst gehört (Teile eines alten Satzes, liegengebliebene
-    Temporärdateien) – damit ein Container nicht sich selbst einpackt, wenn er in einem
+    Hilfsdateien) – damit ein Container nicht sich selbst einpackt, wenn er in einem
     Quellordner liegt. Alles andere gehört in den Container, auch wenn es ähnlich heißt."""
     numbered = re.compile(re.escape(output.name) + r"\.\d{3,}")
-    temporary = re.compile(r"\." + re.escape(output.name) + r"(\.\d{3,})?\.[a-z0-9_]{8}\.partial")
+    temporary = re.compile(r"\." + re.escape(output.name) + r"((\.\d{3,})?\.([a-z0-9_]{8}\.partial|[0-9a-f]{8}\.alt)"
+                           r"|\.tres0r-(append|swap))")
     folder = (output.parent if str(output.parent) else Path(".")).resolve()
     own: set[str] | None = None
 
@@ -282,6 +288,23 @@ def part_size_of(path: str | os.PathLike[str]) -> int | None:
         return None
     parts = parts_of(base)
     return os.path.getsize(parts[0]) if len(parts) > 1 else max(MIN_PART, os.path.getsize(parts[0]))
+
+
+def _foreign(part: Path) -> Tres0rError:
+    return Tres0rError(f"{part} gehört nicht nachweislich zum bisherigen Container und wird nicht angetastet, steht "
+                       "dem neuen aber im Weg – bitte die Datei umbenennen, löschen oder einen anderen Namen wählen.")
+
+
+def refuse_foreign(base: Path, count: int, own: Iterable[Path] | None = None) -> None:
+    """Fehler, wenn einem Satz aus (mindestens) ``count`` Teilen fremde Dateien im Weg stehen. Wie viele
+    Teile es werden, weiß beim Aufruf niemand – ``--force`` meint sie deshalb nicht mit. Teil 1
+    zählt nicht: Ihn nennt man mit dem Namen der Ausgabe selbst."""
+    own = set(own_parts(base) if own is None else own)
+    for number in range(2, count + 1):
+        if os.path.lexists(part := part_name(base, number)) and part not in own:
+            raise _foreign(part)
+    if (follower := _candidates(base).get(count + 1)) is not None and follower not in own:
+        raise _foreign(follower)  # gehörte beim Lesen dazu
 
 
 class VolumeWriter(io.RawIOBase):
@@ -334,7 +357,7 @@ class VolumeWriter(io.RawIOBase):
         obsolete = self._make_room(finals, overwrite, replaces)
         for temp in self._temps if prepare is not None else ():
             prepare(temp)
-        _swap_in(list(zip(self._temps, finals)), obsolete)
+        _swap_in(self.base, list(zip(self._temps, finals)), obsolete)
         self._temps = []
         return finals
 
@@ -343,26 +366,19 @@ class VolumeWriter(io.RawIOBase):
         for final in finals:
             if os.path.isdir(final):
                 raise Tres0rError(f"{final} ist ein Ordner – bitte einen anderen Namen für den Container wählen.")
-        others = [p for p in existing_parts(self.base) if p not in finals]
         obsolete: list[Path] = []
         if overwrite:
-            named = self.base.name.endswith(".tres0r")  # so nummeriert heißt nur, was tres0r angelegt hat
             own = {*own_parts(self.base), *replaces}
-            for final in finals[1:]:  # Wie viele Teile es werden, weiß vorher niemand – fremde Dateien schonen
-                if _is_container_start(final) or (own and not named and os.path.lexists(final) and final not in own):
-                    raise Tres0rError(f"{final} gehört nicht zum bisherigen Container und wird nicht überschrieben – "
-                                      "bitte die Datei umbenennen oder einen anderen Namen wählen.")
-            obsolete = others if named else [p for p in own if p not in finals]
+            refuse_foreign(self.base, len(finals), own)
+            obsolete = sorted(p for p in own if p not in finals)
             if os.path.lexists(self.base):  # vorher eine einzelne Datei gleichen Namens
-                obsolete = [*obsolete, self.base]
+                obsolete.append(self.base)
         elif taken := [p for p in finals if os.path.lexists(p)]:
             raise Tres0rError(f"{taken[0]} existiert bereits.")
-        left = [p for p in others if p not in obsolete]
-        follows = part_name(self.base, len(finals) + 1) in left
+        left = [p for p in existing_parts(self.base) if p not in finals and p not in obsolete]
         ended = _ends_set(os.path.getsize(self._temps[0]), os.path.getsize(self._temps[-1]), len(finals))
-        if left and (follows or not ended):
-            raise Tres0rError(f"{left[0]} existiert bereits und gehörte beim Lesen zum neuen Container – bitte die "
-                              "Datei umbenennen, löschen oder einen anderen Namen wählen.")
+        if left and (not ended or left[0] == part_name(self.base, len(finals) + 1)):
+            raise _foreign(left[0])
         return obsolete
 
     def abort(self) -> None:
@@ -377,43 +393,200 @@ class VolumeWriter(io.RawIOBase):
         return list(self._temps)
 
 
-def _swap_in(new: list[tuple[Path, Path]], obsolete: list[Path]) -> None:
-    """Fertige Dateien ``(jetzt, künftig)`` an ihren Platz bringen und ``obsolete`` entfernen.
+INTERRUPTED = "Das Ersetzen dieses Containers wurde unterbrochen – 'tres0r repair' bringt es zu Ende."
+_DONE, _FORWARD, _BACK = "fertig", "vorwärts", "zurück"
 
-    Scheitert ein Schritt, ist danach alles wie vorher. Jede Umbenennung für sich ist atomar,
-    der ganze Satz nicht: Ließ sich Teil 2 nicht ersetzen, blieb ein Gemisch aus neuem und
-    altem Container liegen – beide verloren. Deshalb bleibt der alte Stand unter anderem
-    Namen erhalten, bis der neue vollständig ist.
-    """
-    kept: list[tuple[Path, Path]] = []  # (Ablage, eigentlicher Name)
 
-    def set_aside(path: Path) -> None:
-        aside = path.with_name(f".{path.name}.{os.urandom(4).hex()}.alt")
-        kept.append((aside, path))
-        os.replace(path, aside)
-
+def _fingerprint(path: Path) -> list | None:
+    """Woran eine Datei nach einem Absturz wiederzuerkennen ist. Der Anfang genügt: Er ist bei jedem
+    Container zufällig. None: nicht lesbar."""
     try:
-        for path in obsolete:
-            set_aside(path)
-        for temp, final in new:
-            if os.path.lexists(final):
-                set_aside(final)
-            os.replace(temp, final)
+        with open(path, "rb") as f:
+            return [os.fstat(f.fileno()).st_size, hashlib.sha256(f.read(1 << 16)).hexdigest()]
+    except OSError:
+        return None
+
+
+def _is(path: Path, fingerprint: list | None) -> bool:
+    return os.path.lexists(path) and (fingerprint is None or _fingerprint(path) == fingerprint)
+
+
+@dataclass
+class _Swap:
+    """Austausch eines Containers, zu dem mehrere Dateien gehören.
+
+    Jede Umbenennung für sich ist atomar, alle zusammen nicht: Blieb es bei der Hälfte, lag ein Gemisch
+    aus neuem und altem Container da – beide unlesbar. Deshalb kommt das Alte erst beiseite (".alt") und
+    wird gelöscht, wenn alles Neue an seinem Platz ist. Ein Journal neben dem Container hält fest, was
+    wohin gehört; damit bringt ``finish_swap`` den Austausch auch nach einem Stromausfall zu Ende."""
+
+    base: Path
+    new: list[tuple[Path, Path, list | None]]  # (jetzt, künftig, Fingerabdruck)
+    old: list[tuple[Path, Path, list | None]]  # (Ablage, bisheriger Platz, Fingerabdruck)
+
+    @staticmethod
+    def journal(base: Path) -> Path:
+        return base.with_name(f".{base.name}.tres0r-swap")
+
+    @staticmethod
+    def _place(base: Path, number: int) -> Path:
+        return part_name(base, number) if number else base  # 0: vorher eine einzelne Datei
+
+    @classmethod
+    def load(cls, base: Path) -> _Swap | None:
+        """None: kein Journal oder ein halb geschriebenes – dann ist auch noch nichts umbenannt."""
+        try:
+            data = json.loads(cls.journal(base).read_text(encoding="ascii"))
+            entries = {}
+            for kind, suffix in (("new", "partial"), ("old", "alt")):
+                entries[kind] = []
+                for number, token, fingerprint in data[kind]:
+                    if type(number) is not int or number < 0 or not re.fullmatch(r"[a-z0-9_]{8}", token):
+                        return None  # Namen entstehen nur aus Nummer und Kürzel, nie aus dem Journal
+                    place = cls._place(base, number)
+                    entries[kind].append((place.with_name(f".{place.name}.{token}.{suffix}"), place, fingerprint))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return cls(base, **entries)
+
+    def save(self) -> None:
+        def rows(entries: list) -> list:
+            return [[0 if place == self.base else int(place.name.rpartition(".")[2]),
+                     side.name.split(".")[-2], fingerprint] for side, place, fingerprint in entries]
+
+        with open(self.journal(self.base), "wb") as f:
+            f.write(json.dumps({"new": rows(self.new), "old": rows(self.old)}).encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+        fsync_dir(self.base.parent)
+
+    def state(self) -> str | None:
+        """Was noch zu tun ist. None: nichts – das Journal passt nicht zu dem, was jetzt daliegt. Wer
+        inzwischen von Hand etwas anderes hingelegt hat, dem darf ein altes Journal nichts ersetzen."""
+        known: dict[Path, list] = {self.base: []}
+        for _, place, fingerprint in (*self.new, *self.old):
+            known.setdefault(place, []).append(fingerprint)
+        if any(os.path.lexists(place) and not any(_is(place, f) for f in prints) for place, prints in known.items()):
+            return None
+        finals = {final for _, final, _ in self.new}
+        arrived = [_is(final, f) for _, final, f in self.new]
+        if all(arrived) and not any(place not in finals and os.path.lexists(place) for _, place, _ in self.old):
+            return _DONE
+        if all(here or _is(temp, f) for here, (temp, _, f) in zip(arrived, self.new)):
+            return _FORWARD
+        places = {place for _, place, _ in self.old}
+        begun = any(os.path.lexists(aside) for aside, _, _ in self.old) or bool(self.old) and any(
+            here and final not in places for here, (_, final, _) in zip(arrived, self.new))
+        return _BACK if begun and all(_is(aside, f) or _is(place, f) for aside, place, f in self.old) else None
+
+    def advance(self) -> None:
+        """Austausch ausführen oder nach einer Unterbrechung fortsetzen."""
+        moved = {final for temp, final, _ in self.new if not os.path.lexists(temp)}
+        for aside, place, _ in self.old:
+            if place not in moved and os.path.lexists(place) and not os.path.lexists(aside):
+                os.replace(place, aside)
+        for temp, final, _ in self.new:
+            if final not in moved:
+                os.replace(temp, final)
+        fsync_dir(self.base.parent)  # bevor das Alte gelöscht wird
+
+    def roll_back(self) -> list[str]:
+        """Den alten Stand zurückholen. Gibt zurück, was sich nicht machen ließ."""
+        failed: list[str] = []
+        for aside, place, _ in self.old:
+            if os.path.lexists(aside):
+                _attempt(lambda a=aside, p=place: os.replace(a, p), failed, f"{aside.name} -> {place.name}")
+        places = {place for _, place, _ in self.old}
+        for temp, final, fingerprint in self.new:
+            if final not in places and not os.path.lexists(temp) and _is(final, fingerprint):
+                _attempt(final.unlink, failed, f"{final.name} (neu, unvollständig)")
+        fsync_dir(self.base.parent)
+        return failed
+
+    def forget(self) -> None:
+        _attempt(self.journal(self.base).unlink, [], "")  # bleibt es liegen, erkennt state(), dass es erledigt ist
+
+    def clean_up(self) -> None:
+        try:
+            remove_replaced([aside for aside, _, _ in self.old])
+            fsync_dir(self.base.parent)
+        finally:
+            self.forget()
+
+
+def _swap_in(base: Path, new: list[tuple[Path, Path]], obsolete: list[Path]) -> None:
+    """Fertige Dateien ``(jetzt, künftig)`` an ihren Platz bringen und ``obsolete`` entfernen.
+    Scheitert ein Schritt, ist danach alles wie vorher."""
+    old = [*obsolete, *(final for _, final in new if os.path.lexists(final))]
+    swap = _Swap(base, [(temp, final, _fingerprint(temp)) for temp, final in new],
+                 [(p.with_name(f".{p.name}.{os.urandom(4).hex()}.alt"), p, _fingerprint(p)) for p in old])
+    try:
+        swap.save()
+        swap.advance()
     except BaseException as e:
-        restored = {path for aside, path in kept if os.path.lexists(aside)}
-        stuck = []
-        for temp, final in new:
-            if final not in restored and not os.path.lexists(temp):
-                _attempt(final.unlink, stuck, f"{final.name} (neu, unvollständig)")
-        for aside, path in kept:
-            if path in restored:
-                _attempt(lambda a=aside, p=path: os.replace(a, p), stuck, f"{aside.name} -> {path.name}")
-        if stuck:
+        if failed := swap.roll_back():
             raise Tres0rError(f"Ersetzen fehlgeschlagen ({e}), und der alte Container ließ sich nicht ganz "
-                              f"zurückholen. Er ist nicht verloren – in {new[0][1].parent} bitte von Hand "
-                              f"umbenennen bzw. entfernen: {', '.join(stuck)}") from e
+                              "zurückholen. Er ist nicht verloren: Ist die Ursache behoben, stellt ihn 'tres0r "
+                              f"repair {base}' wieder her. Offen: {', '.join(failed)}") from e
+        swap.forget()
         raise
-    remove_replaced([aside for aside, _ in kept])
+    swap.clean_up()
+
+
+def _pending(path: Path) -> tuple[_Swap | None, str | None]:
+    """Unterbrochener Austausch, zu dem ``path`` (Basisname oder ein Teil) gehört, und sein Stand."""
+    match = _SUFFIX.search(path.name)
+    for base in (path, *([path.with_name(path.name[: match.start()])] if match and match.start() else [])):
+        swap = _Swap.load(base)
+        if swap is not None and (state := swap.state()) is not None:
+            return swap, state
+    return None, None
+
+
+def interrupted(path: Path) -> bool:
+    """Liegt gerade ein Gemisch aus altem und neuem Container da?"""
+    return _pending(path)[1] in (_FORWARD, _BACK)
+
+
+def finish_swap(path: Path) -> tuple[Path, str] | None:
+    """Unterbrochenen Austausch zu Ende bringen: (Basisname, was geschah); None: Es gab keinen.
+
+    Vorwärts, wenn das Neue noch ganz da ist – es war vollständig geschrieben, bevor der Austausch
+    begann. Sonst zurück zum Alten."""
+    swap, state = _pending(path)
+    if swap is None:
+        return None
+    if state == _BACK:
+        if failed := swap.roll_back():
+            raise Tres0rError("Der alte Container ließ sich nicht ganz zurückholen, nichts ist verloren. Offen: "
+                              + ", ".join(failed))
+        swap.forget()
+        return swap.base, "Unterbrochenes Ersetzen zurückgenommen – es gilt wieder der alte Container."
+    if state == _FORWARD:
+        swap.advance()
+    swap.clean_up()
+    return swap.base, "Unterbrochenes Ersetzen abgeschlossen – es gilt der neue Container."
+
+
+def forget_swap(base: Path) -> None:
+    """Journal eines früheren Austauschs entfernen: Unter diesem Namen steht jetzt etwas Neues."""
+    _attempt(lambda: _Swap.journal(base).unlink(missing_ok=True), [], "")
+
+
+def fsync_dir(path: Path) -> None:
+    """Verzeichniseintrag nach os.replace() dauerhaft machen (nur POSIX)."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _attempt(action: Callable[[], object], failed: list[str], what: str) -> None:

@@ -397,9 +397,11 @@ abgeschnittener fällt bei der Prüfung auf. Schlüsseländerungen behalten die
 Aufteilung. Größen: `4G`/`700M` (1024er), `650MB` (1000er), mindestens 1 MiB.
 
 `--force` tauscht einen Satz als Ganzes aus: Scheitert das, bleibt der alte. Dafür
-liegen kurz beide nebeneinander. Fällt genau dabei der Strom aus, liegen die alten Teile als
-`.Archiv.tres0r.001.….alt` im Ordner – zum Zurückholen umbenennen, sonst löschen. Dateien, die nur ähnlich heißen (`Archiv.2024` neben
-`Archiv`), gehören nicht dazu; stünde eine dem neuen Satz im Weg, gibt es einen Fehler.
+liegen kurz beide nebeneinander. Fällt genau dabei der Strom aus, bringt `tres0r repair Archiv.tres0r`
+(ohne Passwort) den Austausch zu Ende; das nächste `pack --force` erledigt das von selbst.
+
+`--force` löscht nur Teile, die nachweislich zum alten Satz gehören, keine anderen Dateien wie
+`Archiv.tres0r.2024`. Steht eine davon dem neuen Satz im Weg, gibt es einen Fehler.
 
 ### Einhängen: mount
 
