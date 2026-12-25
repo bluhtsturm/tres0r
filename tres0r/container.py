@@ -209,22 +209,6 @@ def format_size(n: int) -> str:
     return f"{size:.1f} TiB"
 
 
-def _fsync_dir(path: Path) -> None:
-    """Verzeichniseintrag nach os.replace() dauerhaft machen (nur POSIX)."""
-    if os.name != "posix":
-        return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 def _existing_ancestor(path: Path) -> Path:
     path = Path(os.path.abspath(path))
     while not path.exists() and path.parent != path:
@@ -684,6 +668,9 @@ def create(
         params.validate()
     volumes.check_part_size(split)
     output = Path(output)
+    _check_target(output, overwrite, split=split)
+    if overwrite:
+        volumes.finish_swap(output)  # vor dem Durchsuchen: Die Dateien liegen womöglich in einem Quellordner
     if isinstance(sources, Plan):
         plan = sources
         _refuse_output_as_source([path for path, arc, _ in plan.entries if "/" not in arc], output)
@@ -694,7 +681,6 @@ def create(
             f"{len(plan.issues)} Name(n) sind nicht auf allen Systemen gültig, z. B. "
             f"{plan.issues[0].path}: {plan.issues[0].detail}."
         )
-    _check_target(output, overwrite)
     parent = output.parent if str(output.parent) else Path(".")
     if not parent.is_dir():
         raise Tres0rError(f"Zielordner {parent} existiert nicht.")
@@ -706,9 +692,11 @@ def create(
     if check_space:
         check_free_space(parent, estimate_size(plan, pad), "den Container")
 
-    with atomic_output(output, overwrite=overwrite, split=split) as f:
-        excluder, is_part = _Excluder([output]), volumes.part_filter(output)
-        entries = [e for e in plan.entries if not excluder(e[0], e[2]) and not is_part(e[0])]
+    excluder, is_part = _Excluder([output]), volumes.part_filter(output)
+    entries = [e for e in plan.entries if not excluder(e[0], e[2]) and not is_part(e[0])]
+    at_least = 0 if compress else sum(st.st_size for _, _, st in entries
+                                      if stat.S_ISREG(st.st_mode) and st.st_nlink == 1)  # Hardlinks zählen nur einmal
+    with _atomic_output(output, overwrite=overwrite, split=split, at_least=at_least) as f:
         dek = rng.random_bytes(32)
         kdf_phase = _tracker(progress, "schlüssel")
         slots, shares = _make_slots(dek, password, params, recipients, recovery, keyfile,
@@ -1729,21 +1717,27 @@ def atomic_output(path: str | os.PathLike[str], *, overwrite: bool = False,
         yield out
 
 
-def _check_target(path: Path, overwrite: bool, plain: bool = False) -> None:
+def _check_target(path: Path, overwrite: bool, *, plain: bool = False, split: int | None = None) -> None:
     """Kann hier eine neue Datei bzw. ein neuer Container entstehen? Vor jeder Arbeit fragen."""
     if os.path.isdir(path):
         raise Tres0rError(f"{path} ist ein Ordner – bitte einen Dateinamen angeben.")
     taken = (path if os.path.lexists(path) else None) if plain else volumes.occupied_by(path)
     if taken is not None and not overwrite:
         raise Tres0rError(f"{taken} existiert bereits.")
+    if not plain and not overwrite and volumes.interrupted(path):
+        raise FormatError(volumes.INTERRUPTED)
+    if split and not overwrite and (left := volumes.existing_parts(path)):
+        raise Tres0rError(f"{left[0]} existiert bereits (Rest eines früheren Teilesatzes?) – beim Lesen "
+                          "gehörte die Datei zum neuen Container.")
 
 
 @contextmanager
 def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
                    like: os.stat_result | None = None, replaces: Sequence[Path] = (),
-                   plain: bool = False) -> Iterator[BinaryIO]:
+                   at_least: int = 0, plain: bool = False) -> Iterator[BinaryIO]:
     """Wie ``atomic_output``; ``like``: Rechte und Besitzer der Datei, die ersetzt wird,
-    ``replaces``: alle Teile des Satzes, der umgeschrieben wird.
+    ``replaces``: alle Teile des Satzes, der umgeschrieben wird, ``at_least``: so viele Byte
+    werden es sicher – damit fällt eine fremde Datei im Weg vor dem Packen auf.
 
     ``plain``: Es entsteht kein Container, sondern eine gewöhnliche Datei (Entschlüsseltes, eine
     Identität). Dann zählt nur dieser eine Pfad: "bericht.001" ist etwas anderes als "bericht" –
@@ -1752,10 +1746,11 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
         if like is not None:
             _adopt_owner_and_mode(tmp, like)
 
-    _check_target(path, overwrite, plain)
-    if split and not overwrite and (left := volumes.existing_parts(path)):
-        raise Tres0rError(f"{left[0]} existiert bereits (Rest eines früheren Teilesatzes?) – beim Lesen "
-                          "gehörte die Datei zum neuen Container.")  # vor dem Packen melden, nicht danach
+    _check_target(path, overwrite, plain=plain, split=split)
+    if overwrite and not plain:
+        volumes.finish_swap(path)  # sonst hielte own_parts das Gemisch für fremde Dateien
+        if split:
+            volumes.refuse_foreign(path, at_least // split + 1, {*volumes.own_parts(path), *replaces})
     parent = path.parent if str(path.parent) else Path(".")
     if split:
         writer = volumes.VolumeWriter(path, split)
@@ -1763,7 +1758,7 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
             yield writer
             writer.commit(overwrite, prepare, replaces)
             _forget_journal(path)
-            _fsync_dir(parent)
+            volumes.fsync_dir(parent)
         except BaseException:
             writer.abort()
             raise
@@ -1784,7 +1779,7 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
         volumes.remove_replaced(old_set)
         if replaces:
             _forget_journal(path)
-        _fsync_dir(parent)
+        volumes.fsync_dir(parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -1796,6 +1791,7 @@ def _forget_journal(path: Path) -> None:
         segments.journal_path(path).unlink(missing_ok=True)
     except OSError:
         pass  # es gehört nachweislich nicht zum neuen Container und wird ignoriert
+    volumes.forget_swap(path)
 
 
 def _adopt_owner_and_mode(tmp: Path, like: os.stat_result) -> None:
@@ -2810,7 +2806,7 @@ def append(
 
         segments.write_journal(path, size_before, None if header.segmented else header.to_bytes(),
                                header.stream_nonce)
-        _fsync_dir(parent)
+        volumes.fsync_dir(parent)
         try:
             raw.seek(size_before)
             out = _WriteAll(raw)
@@ -2844,7 +2840,7 @@ def append(
         os.fsync(f.fileno())
         size_after = f.seek(0, io.SEEK_END)
     journal.unlink(missing_ok=True)
-    _fsync_dir(parent)
+    volumes.fsync_dir(parent)
     return AppendResult(path=path, segment=len(table) - 1, entries=len(entries), size=size_after,
                         added=size_after - size_before, skipped=list(plan.skipped), excluded=plan.excluded,
                         issues=list(plan.issues))
@@ -2875,15 +2871,21 @@ def _state_before(f, header: v2.HeaderV2, dek: bytes, journal: dict, total: int)
 
 
 def repair(container: str | os.PathLike[str], credentials: Unlock) -> RepairResult:
-    """Nach einem unterbrochenen Anhängen einen gültigen Stand herstellen.
+    """Nach einem unterbrochenen Anhängen oder Ersetzen einen gültigen Stand herstellen.
 
+    * Ersetzen eines Teilesatzes: abschließen, wenn der neue Container noch vollständig da ist,
+      sonst den alten zurückholen. ``credentials`` sind dafür nicht nötig (None).
     * Tabelle am Ende gültig: Anhängen war fertig geschrieben – abschließen.
     * Sonst mit Journal: auf den Stand davor zurücksetzen (nur wenn dieser nachweislich gilt).
     * Sonst: auf die letzte gültige Segmenttabelle kürzen.
     """
     path = Path(container)
+    if (finished := volumes.finish_swap(path)) is not None:
+        base, action = finished
+        return RepairResult(action=action, size=volumes.size_of(base))
     if volumes.base_of(path) is not None:
-        raise Tres0rError("Aufgeteilte Container haben keine angehängten Segmente.")
+        raise Tres0rError("Aufgeteilte Container haben keine angehängten Segmente, und hier wurde auch kein "
+                          "Ersetzen unterbrochen – nichts zu reparieren.")
     with open(path, "r+b") as f:
         header = read_header(f)
         journal = segments.read_journal(path, header)

@@ -143,14 +143,16 @@ def test_failed_split_write_leaves_nothing(tmp_path):
 # --- Reste und Nachbarn -----------------------------------------------------------
 def test_leftover_parts_do_not_join_a_new_set(tmp_path, big):
     """Fund: Ein übrig gebliebenes ".006" gehörte beim Lesen zum neuen Satz – das Packen meldete
-    Erfolg, der Container war unlesbar. Mit --force blieben Reste hinter einer Lücke liegen."""
+    Erfolg, der Container war unlesbar. Mit --force blieben Reste hinter einer Lücke liegen.
+    Inzwischen löscht --force sie nur, wenn sie nachweislich zum alten Satz gehören."""
     out = tmp_path / "s.tres0r"
     (tmp_path / "s.tres0r.006").write_bytes(b"Rest eines alten Satzes")
     with pytest.raises(Tres0rError, match=r"s\.tres0r\.006 existiert bereits"):
         pack([big], out, split=MIB)
     assert parts(tmp_path) == ["s.tres0r.006"]  # vor dem Packen gemeldet, nichts angelegt
     pack([big], out, split=MIB, overwrite=True)
-    assert len(parts(tmp_path)) == 4 and container.verify(out, PASSWORD).files == 4
+    assert len(parts(tmp_path)) == 5 and container.verify(out, PASSWORD).files == 4  # stört hinter der Lücke nicht
+    (tmp_path / "s.tres0r.006").unlink()
     (tmp_path / "s.tres0r.002").unlink()  # alter Satz mit Lücke
     small = pack([big / "klein.txt"], out, overwrite=True)  # brach mit "Teil 2 fehlt" ab
     assert parts(tmp_path) == ["s.tres0r"] and small.size == out.stat().st_size

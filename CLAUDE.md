@@ -94,7 +94,9 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   liegengebliebenes Journal auch für einen neuen Container gleichen Namens.
 * **Teilesätze (`volumes.py`):** Die Endung beweist nichts – „Bericht.2024“ neben „Bericht“ ist
   eine fremde Datei. Löschen, Auslassen und Überschreiben nur nach `own_parts` (Kennung in
-  Teil 1, gleiche Größen), nie nach dem Namen. Ein Satz wird nur als Ganzes ersetzt (`_swap_in`).
+  Teil 1, gleiche Größen), nie nach dem Namen. Ein Satz wird nur als Ganzes ersetzt (`_swap_in`)
+  – mit Journal `.NAME.tres0r-swap`. Es gilt nur, wenn an jedem Platz eine Datei liegt, deren
+  Fingerabdruck es kennt (`_Swap.state`); sonst ersetzte ein altes Journal etwas Neueres.
 * **`_atomic_output`:** Entsteht kein Container (Entschlüsseltes, Identitäten), `plain=True` – sonst
   gelten die Regeln für Teilesätze, und Nachbardateien geraten in Gefahr.
 * **Quellen:** Ausdrücklich Gewähltes nie still auslassen (`_refuse_output_as_source`). Fehlendes im
@@ -172,8 +174,8 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   voller Datenträger über `RLIMIT_FSIZE`, Stromausfall durch Abbruch an jedem Schreibpunkt simuliert.
 * 1.3.3 (Review-Funde): nur automatisch getestet. Gesperrte Dateien beim Austausch eines
   Teilesatzes per monkeypatch, nicht mit einem echten Windows-Programm, das eine Datei offen hält.
-  Offen: Nach einem Stromausfall mitten in `_swap_in` holt nichts die `.alt`-Dateien automatisch
-  zurück; bei Sätzen `….tres0r` räumt `--force --split` alle nummerierten Dateien ohne Kennung weg.
+* Nach 1.3.3: Stromausfall beim Austausch eines Teilesatzes ist simuliert (Abbruch an jeder Stelle,
+  dazu gut 700 echte Prozesse mit SIGKILL unter Linux), nicht mit echtem Stromausfall geprüft.
 * GUI auf echten Desktops: Julian hat sie von Hand ausprobiert – 1.0 unter Debian 13
   (seine Befunde → 1.1.0) und 1.0.1 von PyPI unter Windows Server 2025, beides lief.
   Nicht gezielt geprüft: X11/Wayland, Themes, HiDPI, Drag & Drop, Dateidialoge.

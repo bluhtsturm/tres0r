@@ -1,5 +1,21 @@
 # Changelog
 
+## Unveröffentlicht – Teilesätze: Stromausfall beim Ersetzen, `--force`
+
+Format und Python-API sind unverändert. Behebt die zwei in 1.3.3 genannten Grenzen.
+
+* **Stromausfall beim Ersetzen eines Teilesatzes** (`pack --force`, `passwd`, `keys …`): Alte und neue
+  Teile lagen danach gemischt im Ordner und mussten von Hand umbenannt werden. Jetzt hält ein
+  Journal fest, was wohin gehört. Lesen meldet „Ersetzen wurde unterbrochen“, `tres0r repair`
+  bringt den Austausch ohne Passwort zu Ende, und das nächste `pack --force` tut es von selbst.
+  Fehlt vom neuen Container etwas, kommt der alte zurück. Liegen inzwischen andere Dateien an
+  der Stelle, bleibt alles, wie es ist.
+* **`--force --split`** löschte bei Namen auf `.tres0r` weiterhin fremde nummerierte Dateien
+  (`x.tres0r.2024`) und überschrieb sie, wenn der neue Satz so viele Teile brauchte. Jetzt gilt für
+  alle Namen: Gelöscht wird nur, was nach Kennung und Größe nachweislich zum alten Satz gehört.
+  Steht eine andere Datei im Weg, gibt es einen Fehler, möglichst schon vor dem Packen. **Das
+  kann auch einen Rest eines beschädigten alten Satzes treffen** – dann die genannte Datei löschen.
+
 ## 1.3.3 – Datenverlust bei `--force`, Teilesätze, Ausschlussmuster, Entpacken
 
 Format und Python-API sind unverändert. **Aktualisieren empfohlen:** Bis 1.3.2 konnte `--force`
