@@ -15,6 +15,7 @@ Aktualisieren: pwgen.py einfach ersetzen. Der Vertragstest in
 """
 from __future__ import annotations
 
+import http.client
 import math
 import unicodedata
 from dataclasses import dataclass, field
@@ -86,7 +87,7 @@ def load_wordlist(lang: str = "de") -> tuple[str, ...]:
 def load_wordlist_file(path: str | Path) -> tuple[str, ...]:
     """Eigene Liste laden – gleiches Format wie pwgen ('würfel<TAB>wort' oder nur 'wort')."""
     words = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             words.append(_nfc(line.split()[-1]))
@@ -188,8 +189,10 @@ def hibp_count(password: str) -> int:
     """Treffer in der Pwned-Passwords-Datenbank (k-Anonymität, siehe pwgen)."""
     try:
         return pwgen.check_password_pwned(_nfc(password))
-    except OSError as e:  # URLError, HTTPError, Timeout
+    except (OSError, http.client.HTTPException) as e:  # URLError, HTTPError, Timeout, abgebrochene Antwort
         raise HibpUnavailable(f"HIBP nicht erreichbar: {e}") from None
+    except UnicodeEncodeError:  # Eingabe war kein gültiges UTF-8 (surrogateescape)
+        raise HibpUnavailable("HIBP kennt nur Passwörter in gültigem UTF-8") from None
 
 
 def check_password(password: str, *, online: bool = False) -> PasswordCheck:

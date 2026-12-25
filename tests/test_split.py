@@ -138,3 +138,47 @@ def test_failed_split_write_leaves_nothing(tmp_path):
             f.write(os.urandom(3 * MIB))
             raise RuntimeError("abbruch")
     assert os.listdir(tmp_path) == []
+
+
+# --- Reste und Nachbarn -----------------------------------------------------------
+def test_leftover_parts_do_not_join_a_new_set(tmp_path, big):
+    """Fund: Ein übrig gebliebenes ".006" gehörte beim Lesen zum neuen Satz – das Packen meldete
+    Erfolg, der Container war unlesbar. Mit --force blieben Reste hinter einer Lücke liegen."""
+    out = tmp_path / "s.tres0r"
+    (tmp_path / "s.tres0r.006").write_bytes(b"Rest eines alten Satzes")
+    with pytest.raises(Tres0rError, match=r"s\.tres0r\.006 existiert bereits"):
+        pack([big], out, split=MIB)
+    assert parts(tmp_path) == ["s.tres0r.006"]  # vor dem Packen gemeldet, nichts angelegt
+    pack([big], out, split=MIB, overwrite=True)
+    assert len(parts(tmp_path)) == 4 and container.verify(out, PASSWORD).files == 4
+    (tmp_path / "s.tres0r.002").unlink()  # alter Satz mit Lücke
+    small = pack([big / "klein.txt"], out, overwrite=True)  # brach mit "Teil 2 fehlt" ab
+    assert parts(tmp_path) == ["s.tres0r"] and small.size == out.stat().st_size
+    container.verify(out, PASSWORD)
+
+
+def test_standalone_container_next_to_a_set(tmp_path, big):
+    """Fund: "s.tres0r.2024" (eigener Container) neben dem Satz "s.tres0r.001 …" machte diesen
+    unlesbar ("Teil 5 fehlt") – und fehlte still, wenn der Ordner gepackt wurde."""
+    folder = big.parent
+    pack([big / "klein.txt"], folder / "s.tres0r.2024")
+    (folder / "s.tres0r.0001").write_text("anders nummeriert, kein Teil")
+    pack([folder], folder / "s.tres0r", split=MIB)
+    checked = container.verify(folder / "s.tres0r", PASSWORD)
+    names = {e.name for e in container.list_contents(folder / "s.tres0r", PASSWORD)}
+    assert checked.files == 6 and {"quelle/s.tres0r.2024", "quelle/s.tres0r.0001"} <= names
+    pack([big / "klein.txt"], folder / "s.tres0r", split=MIB, overwrite=True)
+    container.verify(folder / "s.tres0r.2024", PASSWORD)  # von --force nicht angefasst
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Symlinks")
+def test_linked_parts_are_not_changed_halfway(tmp_path, big):
+    out = pack([big], tmp_path / "s.tres0r", split=MIB).path
+    second = tmp_path / "s.tres0r.002"
+    (tmp_path / "platte2").mkdir()
+    second.rename(tmp_path / "platte2" / "teil")
+    second.symlink_to(tmp_path / "platte2" / "teil")
+    container.verify(out, PASSWORD)  # Lesen geht
+    with pytest.raises(Tres0rError, match="Symlinks"):
+        container.change_password(out, PASSWORD, "neu-neu-neu")
+    container.verify(out, PASSWORD)

@@ -229,7 +229,7 @@ landet alles erst am Ende im Zielordner.
 Nach einem unterbrochenen Anhängen einen gültigen Stand herstellen.
 
 * Tabelle am Ende gültig: Anhängen war fertig geschrieben – abschließen.
-* Sonst mit Journal: auf den Stand davor zurücksetzen.
+* Sonst mit Journal: auf den Stand davor zurücksetzen (nur wenn dieser nachweislich gilt).
 * Sonst: auf die letzte gültige Segmenttabelle kürzen.
 
 ### `upgrade(container, credentials, output=None, *, compress=False, pad=True, progress=None, check_space=True, threads=None, split=None)`

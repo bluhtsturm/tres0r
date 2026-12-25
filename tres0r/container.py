@@ -657,7 +657,7 @@ def create(
     return CreateResult(
         path=output,
         entries=len(entries),
-        size=volumes.open_read(output)[1],
+        size=volumes.size_of(output),
         padding=padding,
         skipped=list(plan.skipped),
         excluded=plan.excluded,
@@ -799,7 +799,7 @@ INTERRUPTED = "Ein Anhängen an diesen Container wurde unterbrochen – 'tres0r 
 
 def _interrupted(path: Path, header: AnyHeader, f, total: int) -> bool:
     """Liegt ein Journal vor und ist der Container nicht im fertigen Zustand?"""
-    if segments.read_journal(volumes.base_of(path) or path) is None:
+    if segments.read_journal(volumes.base_of(path) or path, header) is None:
         return False
     if header.version != 2 or not header.segmented:
         return True
@@ -927,7 +927,7 @@ def inspect(container: str | os.PathLike[str]) -> ContainerInfo:
         header = read_header(f)
     base = volumes.base_of(path)
     parts = len(volumes.parts_of(base)) if base is not None else 1
-    interrupted = segments.read_journal(base or path) is not None
+    interrupted = segments.read_journal(base or path, header) is not None
     if header.version == 1:
         level = level_of(header.kdf)
         return ContainerInfo(path=path, kdf=header.kdf, level=level, size=size,
@@ -977,11 +977,24 @@ def list_contents(
             return _list_op(ops[0], progress)
         newest: dict[str, Entry] = {}
         for op in ops:
-            for entry in _list_op(op, progress):
+            entries = _list_op(op, progress)
+            _drop_shadowed(newest, {e.name for e in entries if e.kind != "ordner"})
+            for entry in entries:
                 entry.segment = op.header.number
                 newest.pop(entry.name, None)  # neuere Fassung ersetzt ältere
                 newest[entry.name] = entry
         return list(newest.values())
+
+
+def _drop_shadowed(older: dict, replaced: set[str]) -> None:
+    """Ist ein Ordner in einem neueren Segment eine Datei (oder ein Link), gilt auch sein
+    früherer Inhalt nicht mehr – 'unpack' und 'mount' ersetzen ihn ebenfalls ganz."""
+    for name in list(older):
+        parent = name.rpartition("/")[0]
+        while parent and parent not in replaced:
+            parent = parent.rpartition("/")[0]
+        if parent:
+            del older[name]
 
 
 def _list_op(op: _Opened, progress: Progress) -> list[Entry]:
@@ -1238,6 +1251,7 @@ def _merge_tree(src: Path, dst: Path) -> None:
     Iterativ wie scan(): Rekursiv endete ein Baum mit ~1000 Ebenen, der in zwei
     Segmenten vorkam, in einem RecursionError."""
     pending = [(Path(src), Path(dst))]
+    times: list[tuple[Path, os.stat_result]] = []
     while pending:
         source, destination = pending.pop()
         with os.scandir(source) as it:
@@ -1246,6 +1260,7 @@ def _merge_tree(src: Path, dst: Path) -> None:
             target = destination / item.name
             if item.is_dir(follow_symlinks=False) and target.is_dir() and not target.is_symlink():
                 pending.append((Path(item.path), target))
+                times.append((target, os.stat(item.path)))
                 continue
             if os.path.lexists(target):
                 if target.is_dir() and not target.is_symlink():
@@ -1253,6 +1268,8 @@ def _merge_tree(src: Path, dst: Path) -> None:
                 else:
                     target.unlink()
             os.replace(item.path, target)
+    for target, st in times:  # erst jetzt: Das Verschieben setzte die Zeit der Ordner auf "jetzt"
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, rename: bool, check_space: bool,
@@ -1495,17 +1512,32 @@ def atomic_output(path: str | os.PathLike[str], *, overwrite: bool = False,
     """Datei (oder mit ``split`` einen Teilesatz) erst nach Erfolg an ihren Platz
     bringen; bei Fehlern bleiben keine Reste. Beim Überschreiben verschwinden auch
     Teile, die ein früherer, anders aufgeteilter Container hinterlassen hat."""
-    path = Path(path)
+    with _atomic_output(Path(path), overwrite=overwrite, split=split) as out:
+        yield out
+
+
+@contextmanager
+def _atomic_output(path: Path, *, overwrite: bool, split: int | None,
+                   like: os.stat_result | None = None) -> Iterator[BinaryIO]:
+    """Wie ``atomic_output``; ``like``: Rechte und Besitzer der Datei, die ersetzt wird."""
+    def prepare(tmp: Path) -> None:
+        if like is not None:
+            _adopt_owner_and_mode(tmp, like)
+
     if volumes.exists(path) and not overwrite:
         raise Tres0rError(f"{path} existiert bereits.")
+    if split and not overwrite and (left := volumes.existing_parts(path)):
+        raise Tres0rError(f"{left[0]} existiert bereits (Rest eines früheren Teilesatzes?) – beim Lesen "
+                          "gehörte die Datei zum neuen Container.")  # vor dem Packen melden, nicht danach
     parent = path.parent if str(path.parent) else Path(".")
     if split:
         writer = volumes.VolumeWriter(path, split)
         try:
             yield writer
-            writer.commit(overwrite)
+            writer.commit(overwrite, prepare)
             if overwrite and os.path.lexists(path):
                 path.unlink()  # vorher eine einzelne Datei gleichen Namens
+            _forget_journal(path)
             _fsync_dir(parent)
         except BaseException:
             writer.abort()
@@ -1518,20 +1550,62 @@ def atomic_output(path: str | os.PathLike[str], *, overwrite: bool = False,
             yield f
             f.flush()
             os.fsync(f.fileno())
-        stale = volumes.parts_of(path) if overwrite and os.path.lexists(volumes.part_name(path, 1)) else []
+        prepare(tmp)
+        # vorher ein Teilesatz gleichen Namens (auch ein unvollständiger)?
+        stale = volumes.existing_parts(path) if overwrite and os.path.lexists(volumes.part_name(path, 1)) else []
         os.replace(tmp, path)
-        for old in stale:  # vorher ein Teilesatz gleichen Namens
+        for old in stale:
             old.unlink(missing_ok=True)
+        _forget_journal(path)
         _fsync_dir(parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
+def _forget_journal(path: Path) -> None:
+    """Ein Journal beschreibt die Datei, die gerade ersetzt wurde – für die neue gilt es nicht."""
+    try:
+        segments.journal_path(path).unlink(missing_ok=True)
+    except OSError:
+        pass  # es gehört nachweislich nicht zum neuen Container und wird ignoriert
+
+
+def _adopt_owner_and_mode(tmp: Path, like: os.stat_result) -> None:
+    """Geänderter Container statt des alten: gleiche Rechte, soweit möglich gleicher Besitzer.
+    Temporärdateien haben 0600 – nach 'passwd' konnte die Gruppe ihn sonst nicht mehr lesen,
+    nach 'sudo tres0r passwd' nicht einmal mehr der Besitzer."""
+    if os.name != "posix":
+        return
+    for owner, group in ((like.st_uid, -1), (-1, like.st_gid)):
+        try:
+            os.chown(tmp, owner, group)
+        except OSError:
+            pass  # darf nur root bzw. ein Mitglied der Gruppe
+    mode = stat.S_IMODE(like.st_mode) & 0o777
+    if os.stat(tmp).st_gid != like.st_gid:
+        mode &= ~0o070  # Rechte der alten Gruppe nicht einer anderen geben
+    os.chmod(tmp, mode)
+
+
 # ---------------------------------------------------------------------------
 # Passwort und Keyslots ändern
 # ---------------------------------------------------------------------------
-def _rewrite_header(path: Path, old_header_len: int, new_header: bytes, check_space: bool,
+def _real_file(path: Path) -> Path:
+    """Zum Ändern an Ort und Stelle: die Datei hinter einem Symlink.
+
+    Sonst ersetzte die geänderte Kopie nur den Link – die eigentliche Datei bliebe mit dem
+    alten Passwort (oder dem entfernten Schlüssel) liegen, gemeldet würde "geändert"."""
+    if path.is_symlink():
+        path = Path(os.path.realpath(path))
+    base = volumes.base_of(path)
+    if base is not None and any(part.is_symlink() for part in volumes.parts_of(base)):
+        raise Tres0rError(f"Teile von {base.name} sind Symlinks – zum Ändern bitte die Dateien selbst in "
+                          "einen Ordner legen (sonst blieben dort die alten Teile liegen).")
+    return path
+
+
+def _rewrite_header(path: Path, header: AnyHeader, new_header: bytes, check_space: bool,
                     progress: Progress = None) -> None:
     """Neuen Header + unveränderte Nutzdaten in eine neue Datei, dann atomar ersetzen.
 
@@ -1542,19 +1616,19 @@ def _rewrite_header(path: Path, old_header_len: int, new_header: bytes, check_sp
     Container unbrauchbar machen (und v2-Header ändern ihre Länge).
     """
     parent = path.parent if str(path.parent) else Path(".")
-    if segments.read_journal(volumes.base_of(path) or path) is not None:
+    base = volumes.base_of(path)
+    if segments.read_journal(base or path, header) is not None:
         raise FormatError(INTERRUPTED)
-    source, total = volumes.open_read(path)
-    source.close()
+    total = volumes.size_of(path)
     if check_space:
         check_free_space(parent, total, "die geänderte Kopie")
-    counter = _tracker(progress, "kopieren", total - old_header_len)
-    base = volumes.base_of(path) or path
-    with atomic_output(base, overwrite=True, split=volumes.part_size_of(path)) as dst:
+    counter = _tracker(progress, "kopieren", total - header.header_len)
+    with _atomic_output(base or path, overwrite=True, split=volumes.part_size_of(path),
+                        like=os.stat(volumes.part_name(base, 1) if base else path)) as dst:
         src, _ = volumes.open_read(path)
         with src:  # vor dem Ersetzen schließen (Windows!)
             dst.write(new_header)
-            src.seek(old_header_len)
+            src.seek(header.header_len)
             while chunk := src.read(1 << 20):
                 dst.write(chunk)
                 if counter is not None:
@@ -1589,13 +1663,13 @@ def change_password(
 
     ``old_password``: Zugangsdaten zum Entsperren (wie ``credentials``); ``new_password``: das neue Passwort. Ein zweiter Faktor (Keyfile, FIDO2) bleibt.
     """
-    path = Path(container)
+    path = _real_file(Path(container))
     f, _ = volumes.open_read(path)
     with f:
         header = read_header(f)
     if header.version == 1:
         dek, _ = _unlock(header, old_password)
-        _rewrite_header(path, header.header_len, header.rewrap(dek, new_password, params).to_bytes(), check_space,
+        _rewrite_header(path, header, header.rewrap(dek, new_password, params).to_bytes(), check_space,
                         progress)
         return
     dek, used = header.unlock(old_password)
@@ -1617,7 +1691,7 @@ def change_password(
         slots[used] = v2.password_keyfile_slot(dek, new_password, keyfile, params or slot.kdf)
     else:
         slots[used] = v2.password_slot(dek, new_password, params or slot.kdf)
-    _rewrite_header(path, header.header_len, header.with_slots(dek, slots).to_bytes(), check_space, progress)
+    _rewrite_header(path, header, header.with_slots(dek, slots).to_bytes(), check_space, progress)
 
 
 def add_keys(
@@ -1634,11 +1708,11 @@ def add_keys(
     progress: Progress = None,
 ) -> list[int]:
     """Weitere Keyslots hinzufügen. Gibt die Nummern der neuen Slots zurück."""
-    path = Path(container)
+    path = _real_file(Path(container))
     header, dek, _ = _v2_for_keys(path, credentials)
     new, _ = _make_slots(dek, password, params, recipients, recovery, keyfile, None, fido2)
     slots = header.slots + new
-    _rewrite_header(path, header.header_len, header.with_slots(dek, slots).to_bytes(), check_space, progress)
+    _rewrite_header(path, header, header.with_slots(dek, slots).to_bytes(), check_space, progress)
     return list(range(len(header.slots), len(slots)))
 
 
@@ -1653,11 +1727,11 @@ def add_threshold(
 ) -> tuple[int, list]:
     """Schwellwert-Slot hinzufügen: k von n Anteilen öffnen den Container.
     Gibt (Slotnummer, Anteile) zurück – die Anteile gibt es nur jetzt."""
-    path = Path(container)
+    path = _real_file(Path(container))
     header, dek, _ = _v2_for_keys(path, credentials)
     slot, shares = v2.threshold_slot(dek, k, n)
     slots = header.slots + [slot]
-    _rewrite_header(path, header.header_len, header.with_slots(dek, slots).to_bytes(), check_space, progress)
+    _rewrite_header(path, header, header.with_slots(dek, slots).to_bytes(), check_space, progress)
     return len(slots) - 1, shares
 
 
@@ -1673,7 +1747,7 @@ def remove_key(
 
     ``slot_index``: Nummer des Slots wie in ``inspect().slots``.
     """
-    path = Path(container)
+    path = _real_file(Path(container))
     header, dek, _ = _v2_for_keys(path, credentials)
     if not 0 <= slot_index < len(header.slots):
         raise Tres0rError(f"Slot {slot_index} gibt es nicht (vorhanden: 0–{len(header.slots) - 1}).")
@@ -1681,7 +1755,7 @@ def remove_key(
         raise Tres0rError("Der letzte Keyslot kann nicht entfernt werden – der Container wäre unlesbar.")
     removed = header.slots[slot_index]
     slots = [s for i, s in enumerate(header.slots) if i != slot_index]
-    _rewrite_header(path, header.header_len, header.with_slots(dek, slots).to_bytes(), check_space, progress)
+    _rewrite_header(path, header, header.with_slots(dek, slots).to_bytes(), check_space, progress)
     return SlotInfo(slot_index, _SLOT_KIND.get(removed.type, "unbekannt"), removed.describe())
 
 
@@ -1783,9 +1857,12 @@ class _NameGuard:
             # realpath scheitert, wenn ein übergeordneter Eintrag eine Datei oder eine
             # Symlink-Schleife ist – tres0r schreibt so etwas nie. Sonst: roher OSError
             # mit dem Pfad im (danach gelöschten) Staging-Ordner.
-            if e.errno in (errno.ENOTDIR, errno.ELOOP):
+            if e.errno not in (errno.ENOTDIR, errno.ELOOP):
+                raise
+            try:
+                member = self._dead_end_link(member, dest_path)
+            except OSError:
                 raise _not_below_dir(original) from None
-            raise
         name = member.name
         if not _mtime_ok(member.mtime):
             # os.utime würde mit OverflowError/ValueError abbrechen – tarfile fängt nur OSError.
@@ -1835,6 +1912,28 @@ class _NameGuard:
             self._make_link(member, original)
             return None  # angelegt – tarfile überspringt den Eintrag
         return member
+
+    @staticmethod
+    def _dead_end_link(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo:
+        """data_filter für einen Symlink, dessen Ziel sich nicht auflösen lässt: Es ist Teil einer
+        Schleife oder führt durch eine Datei. So etwas gibt es auf echten Platten; data_filter
+        bricht daran ab, und ein einziger solcher Link machte das ganze Backup unentpackbar.
+
+        Geprüft wird ohne realpath: Nach normpath stehen ".." nur noch am Anfang und führen von
+        einem aufgelösten Ordner aus nach oben; alles danach sind Namen in ``dest_path``, und
+        jeder Symlink dort wurde selbst schon geprüft. Liegt der Pfad also innen, führt auch
+        der Link nicht hinaus. OSError: Der Eintrag selbst liegt unter keinem Ordner.
+        """
+        if not member.issym():
+            raise OSError(errno.ENOTDIR, "kein Symlink")
+        checked = tarfile.data_filter(member.replace(linkname=os.curdir, deep=False), dest_path)
+        root = os.path.realpath(dest_path)
+        linkname = os.path.normpath(member.linkname)
+        parent = os.path.realpath(os.path.dirname(os.path.join(root, checked.name)))
+        target = os.path.normpath(os.path.join(parent, linkname))
+        if os.path.isabs(linkname) or os.path.commonpath([root, target]) != root:
+            raise tarfile.LinkOutsideDestinationError(member, target)
+        return checked.replace(linkname=linkname, deep=False)
 
     def _make_link(self, member: tarfile.TarInfo, original: str) -> None:
         """Link anlegen wie tarfile (Ziel ist von data_filter geprüft); geht das nicht,
@@ -1924,7 +2023,7 @@ def upgrade(
     Kompression. Der alte Stream wird vollständig authentifiziert, bevor der neue
     Container an seinen Platz kommt; ohne ``output`` wird atomar ersetzt.
     """
-    path = Path(container)
+    path = Path(container) if output is not None else _real_file(Path(container))
     target = Path(output) if output is not None else (volumes.base_of(path) or path)
     f, total_size = volumes.open_read(path)
     with f:
@@ -1950,7 +2049,8 @@ def upgrade(
     payload_size = total_size - header.header_len
     entries = 0
     split = split if split is not None else (volumes.part_size_of(path) if output is None else None)
-    with atomic_output(target, overwrite=output is None, split=split) as out:
+    like = os.stat(volumes.part_name(target, 1) if volumes.base_of(path) else path) if output is None else None
+    with _atomic_output(target, overwrite=output is None, split=split, like=like) as out:
         f, _ = volumes.open_read(path)
         with f:  # vor dem Ersetzen schließen (Windows!)
             f.seek(header.header_len)
@@ -2006,7 +2106,7 @@ def upgrade(
             entries = len(index)
             if counter is not None:
                 counter.finish()
-    return UpgradeResult(path=target, entries=entries, size=volumes.open_read(target)[1])
+    return UpgradeResult(path=target, entries=entries, size=volumes.size_of(target))
 
 
 # ---------------------------------------------------------------------------
@@ -2275,9 +2375,17 @@ def diff(
     with _open_segments(Path(container), credentials, progress) as ops:
         if ops[0].header.version == 2 and ops[0].header.payload_type == v2.PAYLOAD_RAW:
             raise Tres0rError("Rohdaten-Container enthalten keine Dateien.")
-        remote = {}
+        remote: dict[str, payload.IndexEntry] = {}
         for op in ops:  # neuere Segmente überschreiben ältere
-            remote.update(_manifest(op, progress))
+            newer = _manifest(op, progress)
+            _drop_shadowed(remote, {name for name, e in newer.items() if e.kind != "d"})
+            remote.update(newer)
+    # Liegt der Container selbst im verglichenen Ordner, hat 'pack' ihn ausgelassen – sonst
+    # meldete jeder Vergleich ihn als "neu" und nie "keine Unterschiede".
+    own = _Excluder([Path(container)])
+    base = volumes.base_of(Path(container)) or Path(container)
+    local = {arc: (path, st) for arc, (path, st) in local.items()
+             if arc in remote or not (own(path, st) or volumes.is_part_of(path, base))}
 
     result = DiffResult(quick=quick)
     to_hash: list[tuple[str, Path, payload.IndexEntry, os.stat_result]] = []
@@ -2365,6 +2473,20 @@ class AppendResult:
     issues: list[portability.Issue] = field(default_factory=list)
 
 
+class _WriteAll:
+    """Schreibt immer alles: Ungepufferte Dateien dürfen weniger annehmen als angeboten."""
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+
+    def write(self, data) -> int:
+        view = memoryview(data)
+        done = 0
+        while done < len(view):
+            done += self._raw.write(view[done:])
+        return done
+
+
 def append(
     container: str | os.PathLike[str],
     sources: Sequence[str | os.PathLike[str]] | Plan,
@@ -2406,9 +2528,11 @@ def append(
     excluder = _Excluder([path])
     journal = segments.journal_path(path)
     entries = [e for e in plan.entries if not excluder(e[0], e[2]) and e[0] != journal]
-    parent = path.parent if str(path.parent) else Path(".")
+    parent = journal.parent
 
-    with open(path, "r+b") as f:
+    # Das Segment geht ungepuffert in die Datei: Ist der Datenträger voll, scheitert sonst noch das
+    # Leeren des Puffers – vor dem Kürzen, und der Container bliebe halb beschrieben zurück.
+    with open(path, "r+b") as f, open(path, "r+b", buffering=0) as raw:
         header = read_header(f)
         if header.version != 2:
             raise Tres0rError("Anhängen gibt es ab Formatversion 2 – vorher 'tres0r upgrade'.")
@@ -2433,24 +2557,28 @@ def append(
         flags = v2.FLAG_INDEX | (v2.FLAG_SIGNED if sign_with is not None else 0)
         view = _SegmentView(len(table), v2.PAYLOAD_TAR, compression, flags, nonce, size_before)
 
-        segments.write_journal(path, size_before, None if header.segmented else header.to_bytes())
+        segments.write_journal(path, size_before, None if header.segmented else header.to_bytes(),
+                               header.stream_nonce)
         _fsync_dir(parent)
         try:
-            f.seek(size_before)
-            _write_tar_payload(f, view.payload_key(dek), view, entries, compress=compress, pad=pad,
+            raw.seek(size_before)
+            out = _WriteAll(raw)
+            _write_tar_payload(out, view.payload_key(dek), view, entries, compress=compress, pad=pad,
                                sign_with=sign_with, progress=progress, times=times, xattrs=xattrs, acls=acls,
                                threads=threads)
-            segment_end = f.tell()
+            segment_end = raw.tell()
             table.append(segments.SegmentEntry(size_before - header.header_len, segment_end - size_before,
                                                nonce, compression, flags))
-            f.write(segments.encode_table(dek, header.stream_nonce, table))
-            f.flush()
-            os.fsync(f.fileno())
+            out.write(segments.encode_table(dek, header.stream_nonce, table))
+            os.fsync(raw.fileno())
         except BaseException:
-            f.flush()
-            f.truncate(size_before)  # sofort zurück auf den alten Stand
-            os.fsync(f.fileno())
-            journal.unlink(missing_ok=True)
+            try:
+                raw.truncate(size_before)  # sofort zurück auf den alten Stand
+                os.fsync(raw.fileno())
+            except OSError:
+                pass  # Datenträger weg o. Ä.: Das Journal bleibt für 'repair'
+            else:
+                journal.unlink(missing_ok=True)
             raise
         # Abschluss: alte Tabelle(n) entwerten (gegen Abschneiden) bzw. Header umstellen –
         # auch ältere, die ein früherer Absturz an dieser Stelle gültig gelassen hat
@@ -2477,19 +2605,37 @@ class RepairResult:
     size: int
 
 
+def _state_before(f, header: v2.HeaderV2, dek: bytes, journal: dict, total: int) -> bytes | None:
+    """Beschreibt das Journal nachweislich den Stand vor dem Anhängen? Dann den Kopf von
+    damals (leer = unverändert), sonst None. Wird geprüft, bevor repair etwas ändert."""
+    size, before = journal["size"], journal.get("header")
+    if not header.header_len <= size <= total:
+        return None
+    try:
+        if before:
+            original = v2.HeaderV2.from_bytes(bytes.fromhex(before))
+            original.check_mac(dek)
+            same = (original.header_len, original.stream_nonce) == (header.header_len, header.stream_nonce)
+            return original.to_bytes() if same else None
+        segments.read_table(segments._Truncated(f, size), size, header.header_len, dek, header.stream_nonce)
+        return b""
+    except (FormatError, IntegrityError, ValueError, TypeError):
+        return None
+
+
 def repair(container: str | os.PathLike[str], credentials: Unlock) -> RepairResult:
     """Nach einem unterbrochenen Anhängen einen gültigen Stand herstellen.
 
     * Tabelle am Ende gültig: Anhängen war fertig geschrieben – abschließen.
-    * Sonst mit Journal: auf den Stand davor zurücksetzen.
+    * Sonst mit Journal: auf den Stand davor zurücksetzen (nur wenn dieser nachweislich gilt).
     * Sonst: auf die letzte gültige Segmenttabelle kürzen.
     """
     path = Path(container)
     if volumes.base_of(path) is not None:
         raise Tres0rError("Aufgeteilte Container haben keine angehängten Segmente.")
-    journal = segments.read_journal(path)
     with open(path, "r+b") as f:
         header = read_header(f)
+        journal = segments.read_journal(path, header)
         if header.version != 2 or header.payload_type != v2.PAYLOAD_TAR:
             raise Tres0rError("Nur v2-Container mit Dateien können angehängte Segmente haben.")
         total = f.seek(0, io.SEEK_END)
@@ -2507,14 +2653,11 @@ def repair(container: str | os.PathLike[str], credentials: Unlock) -> RepairResu
             f.seek(0)
             f.write(header.with_flags(dek, header.flags | v2.FLAG_SEGMENTS).to_bytes())
             action = "Unterbrochenes Anhängen abgeschlossen."
-        elif journal is not None and header.header_len <= journal["size"] <= total:
+        elif journal is not None and (before := _state_before(f, header, dek, journal, total)) is not None:
             f.truncate(journal["size"])
-            if journal.get("header"):
-                original = bytes.fromhex(journal["header"])
-                if len(original) != header.header_len:
-                    raise FormatError("Journal passt nicht zu diesem Container.")
+            if before:
                 f.seek(0)
-                f.write(original)
+                f.write(before)
             action = "Auf den Stand vor dem Anhängen zurückgesetzt."
         elif header.segmented:
             found = segments.find_last_table(f, total, header.header_len, dek, header.stream_nonce)
@@ -2523,6 +2666,8 @@ def repair(container: str | os.PathLike[str], credentials: Unlock) -> RepairResu
             f.truncate(found[1])
             segments.invalidate_old_tables(f, header.header_len, found[0])
             action = "Auf den letzten gültigen Stand gekürzt."
+        elif journal is not None:
+            raise FormatError("Journal passt nicht zu diesem Container – nichts verändert.")
         else:
             raise Tres0rError("Nichts Sicheres zu reparieren – 'verify' bzw. 'salvage' verwenden.")
         f.flush()

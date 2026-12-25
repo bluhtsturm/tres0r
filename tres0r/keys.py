@@ -184,8 +184,12 @@ def _write_new(path: str | os.PathLike[str], data: bytes) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise Tres0rError(f"{path} existiert bereits – wird nicht überschrieben.") from None
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:  # voller Datenträger: keine halbe Schlüsseldatei hinterlassen
+        os.unlink(path)
+        raise
 
 
 def write_identity_file(
@@ -221,9 +225,11 @@ def protect_identity_file(path: str | os.PathLike[str], passphrase: str, params=
     from . import container
     from .kdf import LEVELS
 
+    if os.path.islink(path):  # sonst ersetzte die geschützte Fassung nur den Link, die echte Datei bliebe offen
+        path = os.path.realpath(path)
     if is_protected(path):
         raise Tres0rError(f"{path} ist bereits geschützt.")
-    text = Path(path).read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8-sig")
     _parse_key_text(text, str(path))  # nur gültige Identitätsdateien verschlüsseln
     data = _encrypt_text(text, passphrase, params or LEVELS["stark"])
     with container.atomic_output(path, overwrite=True) as out:
@@ -236,7 +242,7 @@ def _read_key_text(path: str | os.PathLike[str], passphrase: Passphrase) -> str:
     data = Path(path).read_bytes()
     if not data.startswith(ENCRYPTED_MAGIC):
         try:
-            return data.decode("utf-8")
+            return data.decode("utf-8-sig")  # mit BOM gespeichert (Windows-Editor): kein Teil des Schlüssels
         except UnicodeDecodeError:
             raise KeyFormatError(f"{path} ist keine Identitätsdatei.") from None
     import io
@@ -298,7 +304,7 @@ def load_signing_keys(path: str | os.PathLike[str], passphrase: Passphrase = Non
 
 
 def _public_lines(path: str | os.PathLike[str]) -> list[str]:
-    text = Path(path).read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8-sig")
     return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 

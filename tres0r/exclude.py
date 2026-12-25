@@ -87,7 +87,8 @@ class ExcludeRules:
 
     @classmethod
     def from_file(cls, path: str | Path) -> ExcludeRules:
-        return cls(Path(path).read_text(encoding="utf-8").splitlines())
+        # utf-8-sig: Windows-Editoren stellen ein BOM voran – das erste Muster griff dann still nicht
+        return cls(Path(path).read_text(encoding="utf-8-sig").splitlines())
 
     @classmethod
     def junk(cls) -> ExcludeRules:

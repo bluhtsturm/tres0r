@@ -373,6 +373,10 @@ class HeaderV2:
     def _compute_mac(self, dek: bytes) -> bytes:
         return hmac.new(self.mac_key(dek, self.stream_nonce), self.raw[:-MAC_LEN], "sha256").digest()
 
+    def check_mac(self, dek: bytes) -> None:
+        if not hmac.compare_digest(self._compute_mac(dek), self.mac):
+            raise IntegrityError("Header-Prüfsumme falsch – Header manipuliert oder Container präpariert.")
+
     def _sign(self, dek: bytes) -> HeaderV2:
         unsigned = self._unsigned()
         mac = hmac.new(self.mac_key(dek, self.stream_nonce), unsigned, "sha256").digest()
@@ -406,8 +410,7 @@ class HeaderV2:
         creds = Credentials.coerce(credentials)
 
         def accept(dek: bytes, index: int) -> tuple[bytes, int]:
-            if not hmac.compare_digest(self._compute_mac(dek), self.mac):
-                raise IntegrityError("Header-Prüfsumme falsch – Header manipuliert oder Container präpariert.")
+            self.check_mac(dek)
             return dek, index
 
         for identity in creds.identities:
