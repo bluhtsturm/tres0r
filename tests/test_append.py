@@ -405,7 +405,8 @@ def test_repair_checks_the_old_state_before_cutting(work):
     with open(out, "ab") as f:
         f.write(os.urandom(5000))
     content = out.read_bytes()
-    for header in (b"zu kurz", b"\0" * header_len, content[:header_len - 1] + b"\0"):  # u. a. falsche MAC
+    wrong_mac = content[:header_len - 1] + bytes([content[header_len - 1] ^ 1])  # kippen: "\0" stand dort schon mal
+    for header in (b"zu kurz", b"\0" * header_len, wrong_mac):
         segments.write_journal(out, header_len + 10, header, nonce)
         with pytest.raises(FormatError, match="nichts verändert"):
             container.repair(out, PASSWORD)

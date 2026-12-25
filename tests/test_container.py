@@ -552,7 +552,9 @@ def test_dead_end_links_do_not_spoil_the_backup(tmp_path):
         action(out, tmp_path / label, PASSWORD)
         folder = tmp_path / label / "P"
         assert (folder / "datei").read_text() == "inhalt"
-        assert {n: os.readlink(folder / n) for n in links} == {n: os.path.normpath(t) for n, t in links.items()}
+        # gleiches Ziel; ob tarfile es vereinfacht ("x/../y" -> "y"), hängt von der Python-Version ab
+        assert ({n: os.path.normpath(os.readlink(folder / n)) for n in links}
+                == {n: os.path.normpath(t) for n, t in links.items()})
 
 
 @posix_only
