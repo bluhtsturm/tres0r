@@ -6,7 +6,11 @@ Syntax (an .gitignore angelehnt, bewusst kleiner):
     build/         "/" am Ende: nur Ordner (samt Inhalt)
     docs/entwurf   mit "/": passt auf den Pfad relativ zur Wurzel
     /notizen.txt   führender "/": nur direkt in der Wurzel
+    docs/**/*.log  "**": beliebig viele Ordner dazwischen, auch keiner
     # Kommentar    Kommentare und Leerzeilen werden ignoriert
+
+Im Pfad steht "*" für einen Namen, nicht für mehrere Ebenen: "/*.txt" lässt
+"Unter/a.txt" drin.
 
 Groß-/Kleinschreibung wird auf allen Systemen gleich behandelt (unterschieden),
 damit ein Container unabhängig vom packenden Rechner denselben Inhalt hat.
@@ -49,8 +53,28 @@ class _Pattern:
         if self.dir_only and not is_dir:
             return False
         if self.anchored:
-            return fnmatchcase(relpath, self.glob)
+            return _match_path(relpath.split("/"), self.glob.split("/"))
         return fnmatchcase(relpath.rpartition("/")[2], self.glob)
+
+
+def _match_path(names: list[str], globs: list[str]) -> bool:
+    """Ordner für Ordner vergleichen – fnmatch über den ganzen Pfad ließe "*" auch auf "/" passen,
+    und "/*.txt" schloss still Textdateien in allen Unterordnern aus."""
+    if globs[-1] == "**":
+        globs = [*globs, "*"]  # "docs/**" meint alles in docs, nicht docs selbst
+
+    def skip(states: set[int]) -> set[int]:  # "**" darf auch für keinen Ordner stehen
+        for i in sorted(states):
+            while i < len(globs) and globs[i] == "**":
+                i += 1
+                states.add(i)
+        return states
+
+    used = skip({0})  # so viele Muster können mit den bisherigen Namen verbraucht sein
+    for name in names:
+        used = skip({i if globs[i] == "**" else i + 1 for i in used
+                     if i < len(globs) and (globs[i] == "**" or fnmatchcase(name, globs[i]))})
+    return len(globs) in used
 
 
 def _parse(pattern: str) -> _Pattern | None:

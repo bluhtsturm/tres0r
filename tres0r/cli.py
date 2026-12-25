@@ -681,11 +681,13 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
         output = Path(planned[0][1] + container.SUFFIX)
     else:
         raise Tres0rError("Bei mehreren Quellen bitte -o/--output angeben.")
-    if volumes.exists(output) and not args.force:
-        raise Tres0rError(f"{output} existiert bereits (--force zum Überschreiben).")
+    container._check_target(output, overwrite=True)  # ein Ordner lässt sich auch mit --force nicht ersetzen
+    split = volumes.parse_size(args.split) if args.split else None
+    taken = volumes.occupied_by(output) or next(iter(volumes.existing_parts(output) if split else ()), None)
+    if taken is not None and not args.force:
+        raise Tres0rError(f"{taken} existiert bereits (--force zum Überschreiben).")
     if args.compress:
         container.payload._require_zstd()
-    split = volumes.parse_size(args.split) if args.split else None
 
     plan = container.scan(args.files, exclude=_exclude_rules(args),
                           ignore_files=not args.no_ignore_file, output=output)
@@ -910,8 +912,8 @@ def cmd_append(args: argparse.Namespace, ui: Ui) -> int:
     split = volumes.base_of(Path(args.container))
     if split is not None:
         raise Tres0rError("Anhängen an aufgeteilte Container wird nicht unterstützt.")
-    plan = container.scan(args.files, exclude=_exclude_rules(args), ignore_files=not args.no_ignore_file,
-                          output=args.container)
+    plan = container.scan(container._without_container(args.files, Path(args.container)), exclude=_exclude_rules(args),
+                          ignore_files=not args.no_ignore_file, output=args.container)
     for skipped in plan.skipped:
         ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {printable(skipped)}")
     _unlock_status(ui, info, args)
@@ -1020,6 +1022,10 @@ def _refuse_terminal_output(target: str) -> None:
 def cmd_encrypt(args: argparse.Namespace, ui: Ui) -> int:
     if args.json and args.output == "-":
         raise Tres0rError("--json und Ausgabe auf stdout schließen sich aus.")
+    split = volumes.parse_size(args.split) if args.split else None
+    if split and args.output == "-":
+        raise Tres0rError("--split legt mehrere Dateien an und passt nicht zur Ausgabe auf stdout – bitte -o DATEI "
+                          "angeben.")
     _refuse_terminal_output(args.output)
     if args.input == "-":
         _stdin_is_data(args, "die Daten")
@@ -1037,7 +1043,6 @@ def cmd_encrypt(args: argparse.Namespace, ui: Ui) -> int:
             result = container.encrypt_stream(source, sys.stdout.buffer, setup["password"], params,
                                               progress=ui.progress("Verschlüsseln"), **options)
         else:
-            split = volumes.parse_size(args.split) if args.split else None
             with container.atomic_output(args.output, overwrite=args.force, split=split) as out:
                 result = container.encrypt_stream(source, out, setup["password"], params,
                                                   progress=ui.progress("Verschlüsseln"), **options)
@@ -1071,7 +1076,7 @@ def cmd_decrypt(args: argparse.Namespace, ui: Ui) -> int:
             result = container.decrypt_stream(source, sys.stdout.buffer, creds, signers=signers,
                                               progress=ui.progress("Entschlüsseln"), total=size)
         else:
-            with container.atomic_output(args.output, overwrite=args.force) as out:
+            with container._atomic_output(Path(args.output), overwrite=args.force, plain=True) as out:
                 result = container.decrypt_stream(source, out, creds, signers=signers,
                                                   progress=ui.progress("Entschlüsseln"), total=size)
     finally:
@@ -1388,6 +1393,8 @@ class _Parser(argparse.ArgumentParser):
     englisch ("usage:", "show this help message and exit"). Bedienfehler enden mit Exit 1: argparse
     nimmt 2, und das heißt bei tres0r „falsches Passwort“."""
 
+    json_command: str | None = None  # --json verlangt: Fehler als JSON-Objekt melden (setzt main)
+
     def __init__(self, *args, **kwargs) -> None:
         kwargs.setdefault("formatter_class", _Formatter)
         super().__init__(*args, **kwargs)
@@ -1402,8 +1409,22 @@ class _Parser(argparse.ArgumentParser):
             if re.fullmatch(pattern, message):
                 message = re.sub(pattern, german, message)
                 break
+        if _Parser.json_command is not None:  # stdout enthält immer genau ein Objekt, auch hier
+            print(_to_json({"ok": False, "command": _Parser.json_command, "exit_code": EXIT_ERROR,
+                            "error": {"type": "UsageError", "message": message}}), flush=True)
+            self.exit(EXIT_ERROR)
         self.print_usage(sys.stderr)
         self.exit(EXIT_ERROR, f"{self.prog}: Fehler: {message}\nHilfe: {self.prog} -h\n")
+
+
+def _json_command(argv: list[str]) -> str | None:
+    """Der Befehl, falls ``--json`` verlangt ist, sonst None – auch wenn sich der Aufruf nicht lesen
+    lässt. argparse nimmt eindeutige Abkürzungen an (``--js``)."""
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    if not any(len(arg) > 2 and "--json".startswith(arg) for arg in options):
+        return None
+    words = [arg for arg in options if not arg.startswith("-")]
+    return " ".join(words[:2] if words[:1] == ["keys"] else words[:1])
 
 
 def _common_options() -> argparse.ArgumentParser:
@@ -1783,6 +1804,7 @@ def main(argv: list[str] | None = None) -> int:
     pwgen.setup_stdio()  # UTF-8 auch in der alten Windows-Konsole und bei Umleitung
     _Terminal.stdin_is_data = False
     parser = build_parser()
+    _Parser.json_command = _json_command(sys.argv[1:] if argv is None else list(argv))
     args = parser.parse_args(argv)
     if args.command is None:  # nur "tres0r": die Übersicht statt einer Fehlermeldung
         parser.print_help()

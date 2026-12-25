@@ -37,6 +37,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 
@@ -60,7 +61,7 @@ from .header2 import read_header
 from .kdf import DEFAULT_LEVEL, LEVELS, KdfParams, level_of
 from .keys import Credentials, encode_verify_key, keyfile_id
 from .padding import padme
-from .progress import UNIT_ENTRIES, Progress
+from .progress import UNIT_ENTRIES, Monitor, Progress
 from .progress import tracker as _tracker
 from .stream import DecryptingReader, EncryptingWriter, encrypted_size
 
@@ -250,6 +251,11 @@ def check_free_space(directory: str | os.PathLike[str], needed: int, purpose: st
         )
 
 
+def _own_place(path: Path) -> str:
+    """Pfad ohne Symlinks in den Ordnern davor; ist ``path`` selbst einer, bleibt er es."""
+    return os.path.normcase(os.path.join(os.path.realpath(os.path.dirname(path) or os.curdir), os.path.basename(path)))
+
+
 class _Excluder:
     """Erkennt die Ausgabedatei, falls sie innerhalb einer Quelle liegt."""
 
@@ -261,14 +267,55 @@ class _Excluder:
                 st = os.stat(p)
             except OSError:
                 continue
-            self._names.add(os.path.normcase(os.path.realpath(p)))
+            self._names |= {os.path.normcase(os.path.realpath(p)), _own_place(p)}
             if st.st_ino:  # auf manchen Windows-Dateisystemen 0 -> nicht vergleichbar
                 self._stats.append(st)
 
     def __call__(self, path: Path, st: os.stat_result) -> bool:
         if st.st_ino and any(os.path.samestat(st, other) for other in self._stats):
             return True
+        if stat.S_ISLNK(st.st_mode):  # ein Link *auf* die Ausgabe ("neueste.tres0r") gehört ins Backup
+            return _own_place(path) in self._names
         return os.path.normcase(os.path.realpath(path)) in self._names
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # eine davon gibt es (noch) nicht
+        return False
+
+
+def _refuse_output_as_source(sources: Sequence[Path], output: Path) -> None:
+    """Eine ausdrücklich gewählte Quelle darf nicht zugleich die Ausgabe sein.
+
+    Sonst fiele sie als "Ausgabedatei im Quellordner" still aus der Auswahl, und mit
+    ``overwrite`` ersetzte ein leerer Container das Original."""
+    is_part = volumes.part_filter(output)
+    for source in sources:
+        if _same_file(source, output) or is_part(source):
+            raise Tres0rError(f"{source} ist zugleich Quelle und Ausgabe ({output}) – bitte einen anderen Namen "
+                              "für den Container wählen.")
+
+
+class _WriteAll:
+    """Schreibt immer alles: Ungepufferte Ziele (``python -u``, Pipes, Sockets, eigene Klassen)
+    dürfen weniger annehmen als angeboten – der Rest fehlte sonst still."""
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+
+    def write(self, data) -> int:
+        view = memoryview(data)
+        done = 0
+        while done < len(view):
+            written = self._raw.write(view[done:] if done else data)
+            if written is None and not isinstance(self._raw, io.RawIOBase):
+                break  # viele einfache Schreibobjekte geben nichts zurück und nehmen alles
+            if not written:  # 0, oder None von einem nicht blockierenden Ziel
+                raise OSError(errno.EAGAIN, "Die Ausgabe nimmt keine Daten mehr an")
+            done += written
+        return len(view)
 
 
 def _anonymize(ti: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -342,14 +389,18 @@ def scan(
 
     * ``exclude`` passt auf Pfade, wie ``tres0r list`` sie zeigt ("Projekt/build").
     * Eine ``.tres0rignore`` direkt in einem Quellordner gilt relativ zu diesem.
-    * Explizit angegebene Quellen werden nie ausgeschlossen.
+    * Explizit angegebene Quellen werden nie ausgeschlossen. Ist eine davon zugleich
+      ``output``, folgt ein Fehler; innerhalb eines Quellordners wird ``output`` ausgelassen.
     """
     rules = exclude or ExcludeRules()
     excluder = _Excluder([Path(output)] if output is not None else [])
     plan = Plan()
+    roots = plan_sources(sources)
+    if output is not None:
+        _refuse_output_as_source([root for root, _ in roots], Path(output))
     counter = _tracker(progress, "durchsuchen", None, UNIT_ENTRIES)
 
-    for root, arcname in plan_sources(sources):
+    for root, arcname in roots:
         root_st = os.lstat(root)
         local = ExcludeRules()
         if ignore_files and stat.S_ISDIR(root_st.st_mode) and (root / IGNORE_FILE).is_file():
@@ -373,8 +424,13 @@ def scan(
                 plan.entries.append((path, arc, st))
             elif is_dir:
                 plan.entries.append((path, arc, st))
+                children = []
                 with os.scandir(path) as it:
-                    children = sorted(it, key=lambda e: e.name)
+                    for child in it:
+                        if counter is not None:
+                            counter.check()  # auch in einem einzelnen riesigen Ordner abbrechbar
+                        children.append(child)
+                children.sort(key=lambda e: e.name)
                 for child in reversed(children):  # reversed -> pop() liefert sortiert
                     stack.append(
                         (
@@ -476,20 +532,30 @@ def _wanted_xattr(name: str, xattrs: bool, acls: bool) -> bool:
     return (xattrs and name.startswith("user.")) or (acls and name in ACL_NAMES)
 
 
+# Kein Fehler, sondern "gibt es hier nicht": Dateisystem ohne xattrs, Attribut inzwischen entfernt
+_NO_XATTR = {getattr(errno, name) for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS", "ENODATA") if hasattr(errno, name)}
+
+
 def _read_xattrs(path: Path, is_link: bool, xattrs: bool, acls: bool) -> dict[str, str]:
+    """Gewünschte Attribute; ein Lesefehler bricht ab wie einer im Dateiinhalt – sonst fehlte
+    im Backup, was ausdrücklich verlangt war, und niemand erführe davon."""
     if is_link:
         return {}  # Linux erlaubt user.* nicht an Symlinks
     found = {}
     try:
         names = os.listxattr(path, follow_symlinks=False)
-    except OSError:  # Dateisystem ohne xattr-Unterstützung
-        return {}
+    except OSError as e:
+        if e.errno in _NO_XATTR:
+            return {}
+        raise Tres0rError(f"Erweiterte Attribute von {path} sind nicht lesbar ({e.strerror or e}).") from e
     for name in names:
         if _wanted_xattr(name, xattrs, acls):
             try:
                 value = os.getxattr(path, name, follow_symlinks=False)
-            except OSError:
-                continue
+            except OSError as e:
+                if e.errno in _NO_XATTR:
+                    continue
+                raise Tres0rError(f"Attribut {name} von {path} ist nicht lesbar ({e.strerror or e}).") from e
             found[XATTR_PREFIX + name] = value.decode("utf-8", "surrogateescape")  # binär-sicher
     return found
 
@@ -611,19 +677,24 @@ def create(
     user.*-Attribute bzw. POSIX-ACLs (nur Linux). ``threads``: SHA-256 im
     Hintergrund und zstd-Worker (None = automatisch, 1 = aus).
     Geschrieben wird in eine temporäre Datei im Zielordner, die erst nach
-    vollständigem Erfolg per atomarem os.replace() umbenannt wird.
+    vollständigem Erfolg per atomarem os.replace() umbenannt wird. ``split``: Teilgröße in Byte
+    (mindestens 1 MiB) für einen aufgeteilten Container; None = eine Datei.
     """
     if params is not None:
         params.validate()
+    volumes.check_part_size(split)
     output = Path(output)
-    plan = sources if isinstance(sources, Plan) else scan(sources, exclude=exclude, output=output)
+    if isinstance(sources, Plan):
+        plan = sources
+        _refuse_output_as_source([path for path, arc, _ in plan.entries if "/" not in arc], output)
+    else:
+        plan = scan(sources, exclude=exclude, output=output, progress=progress)
     if strict_names and plan.issues:
         raise NameConflict(
             f"{len(plan.issues)} Name(n) sind nicht auf allen Systemen gültig, z. B. "
             f"{plan.issues[0].path}: {plan.issues[0].detail}."
         )
-    if volumes.exists(output) and not overwrite:
-        raise Tres0rError(f"{output} existiert bereits.")
+    _check_target(output, overwrite)
     parent = output.parent if str(output.parent) else Path(".")
     if not parent.is_dir():
         raise Tres0rError(f"Zielordner {parent} existiert nicht.")
@@ -636,9 +707,8 @@ def create(
         check_free_space(parent, estimate_size(plan, pad), "den Container")
 
     with atomic_output(output, overwrite=overwrite, split=split) as f:
-        excluder = _Excluder([output])
-        entries = [e for e in plan.entries
-                   if not excluder(e[0], e[2]) and not volumes.is_part_of(e[0], output)]
+        excluder, is_part = _Excluder([output]), volumes.part_filter(output)
+        entries = [e for e in plan.entries if not excluder(e[0], e[2]) and not is_part(e[0])]
         dek = rng.random_bytes(32)
         kdf_phase = _tracker(progress, "schlüssel")
         slots, shares = _make_slots(dek, password, params, recipients, recovery, keyfile,
@@ -708,7 +778,9 @@ class _Opened:
     def read_index(self) -> list[payload.IndexEntry] | None:
         if not self.indexed:
             return None
-        return payload.read_index(self.random_access(), sign.TRAILER_LEN if self.signed else 0)
+        if "_index" not in self.__dict__:  # wird mehrfach gebraucht (Auswahl, Platzbedarf, Entpacken)
+            self.__dict__["_index"] = payload.read_index(self.random_access(), sign.TRAILER_LEN if self.signed else 0)
+        return self.__dict__["_index"]
 
     def check_signature(self, signers=None) -> str | None:
         """Nach vollständigem Lesen über stream(): Signatur prüfen, ggf. Unterzeichner verlangen."""
@@ -973,17 +1045,22 @@ def list_contents(
     Chunks entschlüsselt. Vollständig prüft ``verify``."""
     path = Path(container)
     with _open_segments(path, credentials, progress) as ops:
-        if len(ops) == 1:
-            return _list_op(ops[0], progress)
-        newest: dict[str, Entry] = {}
-        for op in ops:
-            entries = _list_op(op, progress)
-            _drop_shadowed(newest, {e.name for e in entries if e.kind != "ordner"})
-            for entry in entries:
-                entry.segment = op.header.number
-                newest.pop(entry.name, None)  # neuere Fassung ersetzt ältere
-                newest[entry.name] = entry
-        return list(newest.values())
+        return _list_ops(ops, progress)
+
+
+def _list_ops(ops: list[_Opened], progress: Progress) -> list[Entry]:
+    """Sichtbarer Inhalt über alle Segmente."""
+    if len(ops) == 1:
+        return _list_op(ops[0], progress)
+    newest: dict[str, Entry] = {}
+    for op in ops:
+        entries = _list_op(op, progress)
+        _drop_shadowed(newest, {e.name for e in entries if e.kind != "ordner"})
+        for entry in entries:
+            entry.segment = op.header.number
+            newest.pop(entry.name, None)  # neuere Fassung ersetzt ältere
+            newest[entry.name] = entry
+    return list(newest.values())
 
 
 def _replaced_folder(name: str, replaced: set[str]) -> str:
@@ -1108,6 +1185,7 @@ def _matches(name: str, patterns: Sequence[str]) -> bool:
 
 
 def _select(index: list[payload.IndexEntry], patterns: Sequence[str]) -> list[int]:
+    """Positionen der gewählten Einträge samt der Hardlink-Ziele, die sie brauchen."""
     chosen = {i for i, e in enumerate(index) if _matches(e.name, patterns)}
     # Hardlinks brauchen ihr Ziel (den letzten gleichnamigen Eintrag davor)
     for i in sorted(chosen):
@@ -1129,6 +1207,25 @@ def _runs(positions: list[int]) -> list[list[int]]:
     return runs
 
 
+def _check_cancelled(progress: Progress) -> None:
+    if isinstance(progress, Monitor):
+        progress.cancel.check()
+
+
+class _Interruptible:
+    """Datenstrom, der vor jedem Lesen das Abbruchsignal prüft. Beim Springen über das
+    Inhaltsverzeichnis zählt der Fortschritt Einträge, nicht Bytes – ein Abbruch während
+    der letzten (oder einzigen) großen Datei bliebe sonst ohne Wirkung."""
+
+    def __init__(self, src, counter) -> None:
+        self._src, self._counter = src, counter
+
+    def read(self, n: int = -1) -> bytes:
+        if self._counter is not None:
+            self._counter.check()
+        return self._src.read(n)
+
+
 def _extract_indexed(op: _Opened, index: list[payload.IndexEntry], positions: list[int],
                      staging: Path, guard, counter=None) -> None:
     """Nur ausgewählte Einträge: pro zusammenhängendem Lauf direkt einsteigen."""
@@ -1137,7 +1234,7 @@ def _extract_indexed(op: _Opened, index: list[payload.IndexEntry], positions: li
         first = index[run[0]]
         _, data = payload.decoded_reader(access.open_at(first.offset), op.header.compression)
         payload.skip(data, first.skip)
-        with tarfile.open(fileobj=data, mode="r|") as tar:
+        with tarfile.open(fileobj=_Interruptible(data, counter), mode="r|") as tar:
 
             def members(tar=tar, run=run):
                 for pos in run:
@@ -1248,13 +1345,17 @@ def _rmtree_iterative(root: str, ignore_errors: bool) -> None:
                 attempt(os.unlink, entry.path)
 
 
-def _merge_tree(src: Path, dst: Path) -> None:
+def _merge_tree(src: Path, dst: Path, *, xattrs: bool = False, acls: bool = False) -> list[str]:
     """src in dst einsortieren; bei gleichem Namen gewinnt src (das neuere Segment).
+
+    Ordner, die es schon gibt, behalten ihren Inhalt und bekommen Zeiten und Attribute der
+    neueren Fassung – wie Dateien ganz: Was dort fehlt, gilt als entfernt. Gibt Hinweise zurück.
 
     Iterativ wie scan(): Rekursiv endete ein Baum mit ~1000 Ebenen, der in zwei
     Segmenten vorkam, in einem RecursionError."""
     pending = [(Path(src), Path(dst))]
-    times: list[tuple[Path, os.stat_result]] = []
+    merged: list[tuple[Path, Path, os.stat_result]] = []
+    warnings: list[str] = []
     while pending:
         source, destination = pending.pop()
         with os.scandir(source) as it:
@@ -1263,7 +1364,7 @@ def _merge_tree(src: Path, dst: Path) -> None:
             target = destination / item.name
             if item.is_dir(follow_symlinks=False) and target.is_dir() and not target.is_symlink():
                 pending.append((Path(item.path), target))
-                times.append((target, os.stat(item.path)))
+                merged.append((Path(item.path), target, os.stat(item.path)))
                 continue
             if os.path.lexists(target):
                 if target.is_dir() and not target.is_symlink():
@@ -1271,50 +1372,127 @@ def _merge_tree(src: Path, dst: Path) -> None:
                 else:
                     target.unlink()
             os.replace(item.path, target)
-    for target, st in times:  # erst jetzt: Das Verschieben setzte die Zeit der Ordner auf "jetzt"
+    # Erst jetzt: Das Verschieben setzte die Zeit der Ordner auf "jetzt". Innere Ordner zuerst –
+    # eine ACL kann den Zugriff durch einen äußeren hindurch verbieten.
+    for source, target, st in reversed(merged):
+        if xattrs or acls:
+            warnings += _copy_xattrs(source, target, str(target.relative_to(dst)), xattrs, acls)
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return warnings
 
 
-def _drop_replaced(part: Path, chosen: list[str], replaced: set[str]) -> int:
-    """Aus dem entpackten Segment löschen, was unter einem inzwischen ersetzten Ordner liegt.
-    Gibt zurück, wie viele der gewählten Einträge das waren."""
-    folders = [folder for name in chosen if (folder := _replaced_folder(name, replaced))]
-    for folder in set(folders):
-        target = part.joinpath(*folder.split("/"))
-        if target.is_dir() and not target.is_symlink():
+def _copy_xattrs(source: Path, target: Path, name: str, xattrs: bool, acls: bool) -> list[str]:
+    """Attribute eines Ordners durch die eines anderen ersetzen (nur die verlangten Arten)."""
+    try:
+        new, old = ({key for key in os.listxattr(path) if _wanted_xattr(key, xattrs, acls)}
+                    for path in (source, target))
+        for key in old - new:
+            os.removexattr(target, key)
+        for key in new:
+            os.setxattr(target, key, os.getxattr(source, key))
+    except OSError as e:
+        return [] if e.errno in _NO_XATTR else [f"{name}: Attribute nicht gesetzt ({e.strerror or e})"]
+    return []
+
+
+def _drop_outdated(guard: _NameGuard, index: list[payload.IndexEntry], only: Sequence[str],
+                   newer: list[payload.IndexEntry]) -> None:
+    """Aus einem mit ``only`` entpackten Segment löschen, was wegen neuerer Segmente nicht mehr gilt.
+
+    * Inhalt unter einem Ordner, der später zur Datei (oder zum Link) wurde. Ohne ``only`` räumt
+      ihn _merge_tree weg; mit ``only`` wurde diese Datei womöglich gar nicht gewählt.
+    * Hardlink-Ziele, die nur als Quelle des Inhalts dabei sind, wenn es sie inzwischen neuer
+      gibt: Neben "b" läge sonst ein "a" mit dem Inhalt von damals."""
+    replaced = {e.name for e in newer if e.kind != "d"}
+    current = {e.name for e in newer}
+    chosen = [index[i].name for i in _select(index, only)]
+    picked = {name for name in chosen if _matches(name, only)}
+    outdated = set()
+    for name in chosen:
+        if (folder := _replaced_folder(name, replaced)) or (name not in picked and name in current):
+            outdated.add(folder or name)
+            guard.count -= 1
+    for name in outdated:
+        target = guard.place(name)
+        if os.path.isdir(target) and not os.path.islink(target):
             _rmtree(target)
-        above = folder.rpartition("/")[0]
-        while above and above not in chosen:  # nur für den Inhalt angelegte Ordner nicht leer zurücklassen
+        elif os.path.lexists(target):
+            os.unlink(target)
+        above = name.rpartition("/")[0]
+        while above and above not in picked:  # nur für den Inhalt angelegte Ordner nicht leer zurücklassen
             try:
-                part.joinpath(*above.split("/")).rmdir()
+                os.rmdir(guard.place(above))
             except OSError:
                 break  # nicht leer oder schon weg
             above = above.rpartition("/")[0]
-    return len(folders)
+
+
+def _space_for(indexes: list[list[payload.IndexEntry] | None], ops: list[_Opened], only) -> int:
+    """Höchster Platzbedarf beim Entpacken der Segmente nacheinander: Jedes liegt erst neben dem
+    bisher Zusammengeführten und ersetzt dort dann die älteren Fassungen."""
+    sizes: dict[str, int] = {}
+    held = peak = 0  # held: ersetzt, belegt aber weiter Platz (Hardlinks auf den alten Inhalt)
+    for index, op in zip(indexes, ops):
+        if index is None:  # ohne Inhaltsverzeichnis: wenigstens die gespeicherte Größe
+            held += op.payload_size or 0
+            peak = max(peak, held + sum(sizes.values()))
+            continue
+        chosen = [index[i] for i in _select(index, only)] if only else index
+        linked = {e.link for e in chosen if e.kind == "h"}
+        part = {e.name: 0 if e.name in linked else e.size for e in chosen}
+        extra = sum(e.size for e in chosen if e.name in linked)
+        peak = max(peak, held + sum(sizes.values()) + sum(part.values()) + extra)
+        held += extra
+        _drop_shadowed(sizes, {e.name for e in chosen if e.kind != "d"})
+        sizes.update(part)
+    return peak
+
+
+def _deliver(staging: Path, dest: Path, progress: Progress) -> list[str]:
+    """Fertig Entpacktes an seinen Platz bringen – ganz oder gar nicht. Gibt die Namen zurück."""
+    names = sorted(os.listdir(staging))
+    conflicts = [n for n in names if os.path.lexists(dest / n)]
+    if conflicts:
+        raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
+    _check_cancelled(progress)  # letzte Gelegenheit
+    try:
+        for name in names:
+            os.replace(staging / name, dest / name)
+    except BaseException as e:
+        stuck = []
+        for name in names:
+            if not os.path.lexists(staging / name):  # war schon verschoben: zurückholen
+                try:
+                    os.replace(dest / name, staging / name)
+                except OSError:
+                    stuck.append(str(dest / name))
+        if stuck:
+            raise Tres0rError(f"Verschieben in den Zielordner fehlgeschlagen ({e}). Diese Einträge sind schon dort "
+                              f"und ließen sich nicht zurücknehmen: {', '.join(stuck)}") from e
+        raise
+    return names
 
 
 def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, rename: bool, check_space: bool,
                       only, signers, xattrs: bool, acls: bool) -> ExtractResult:
+    indexes = [op.read_index() for op in ops]
     if check_space:
-        check_free_space(dest, sum(op.payload_size or 0 for op in ops), "das Entpacken")
+        check_free_space(dest, _space_for(indexes, ops, only), "das Entpacken")
     dest.mkdir(parents=True, exist_ok=True)
     merged = Path(tempfile.mkdtemp(prefix=".tres0r-", dir=dest))
     result = ExtractResult(names=[], entries=0, renamed=[], signed=True)
     seen = set()
     try:
-        # Ohne only räumt _merge_tree ersetzte Ordner weg. Mit only wurde die Datei, die an ihre
-        # Stelle trat, womöglich gar nicht gewählt – dann käme der alte Inhalt wieder zum Vorschein.
-        indexes = [op.read_index() or [] for op in ops] if only else []
         for number, op in enumerate(ops):
+            cleanup = None
+            if only and indexes[number]:
+                newer = [e for later in indexes[number + 1:] for e in later or []]
+                cleanup = partial(_drop_outdated, index=indexes[number], only=only, newer=newer)
             part = Path(tempfile.mkdtemp(prefix=".tres0r-segment-", dir=dest))
             try:
                 one = _extract_opened(op, part, progress=progress, rename=rename, check_space=False, only=only,
-                                      signers=signers, xattrs=xattrs, acls=acls, require_match=False)
-                if only:
-                    replaced = {e.name for newer in indexes[number + 1:] for e in newer if e.kind != "d"}
-                    chosen = [indexes[number][i].name for i in _select(indexes[number], only)]
-                    one.entries -= _drop_replaced(part, chosen, replaced)
-                _merge_tree(part, merged)
+                                      signers=signers, xattrs=xattrs, acls=acls, require_match=False, cleanup=cleanup)
+                result.warnings += _merge_tree(part, merged, xattrs=xattrs, acls=acls)
             finally:
                 _rmtree(part, ignore_errors=True)
             result.entries += one.entries
@@ -1325,15 +1503,9 @@ def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, ren
                 seen.add(one.signer)
         if only and result.entries == 0:
             raise Tres0rError("Kein Eintrag passt zu: " + ", ".join(only))
-        names = sorted(os.listdir(merged))
-        conflicts = [n for n in names if os.path.lexists(dest / n)]
-        if conflicts:
-            raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
-        for name in names:
-            os.replace(merged / name, dest / name)
+        result.names = _deliver(merged, dest, progress)
     finally:
         _rmtree(merged, ignore_errors=True)
-    result.names = names
     result.signer = ", ".join(sorted(seen)) or None
     return result
 
@@ -1383,7 +1555,8 @@ def _apply_xattrs(staging: Path, collected: list[tuple[str, dict[str, bytes]]]) 
 
 def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool, check_space: bool,
                     only: Sequence[str] | None, signers, xattrs: bool = False, acls: bool = False,
-                    require_match: bool = True) -> ExtractResult:
+                    require_match: bool = True, cleanup: Callable[[_NameGuard], None] | None = None) -> ExtractResult:
+    """Ein Segment entpacken. ``cleanup``: letzte Änderung am Entpackten, bevor es ins Ziel kommt."""
     if xattrs or acls:
         _require_xattr_support()
     signer = None
@@ -1447,13 +1620,9 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
         if only and guard.count == 0 and require_match:
             raise Tres0rError("Kein Eintrag passt zu: " + ", ".join(only))
         warnings = guard.finish() + _apply_xattrs(staging, guard.xattrs)
-
-        names = sorted(os.listdir(staging))
-        conflicts = [n for n in names if os.path.lexists(dest / n)]
-        if conflicts:
-            raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
-        for name in names:
-            os.replace(staging / name, dest / name)
+        if cleanup is not None:
+            cleanup(guard)
+        names = _deliver(staging, dest, progress)
     finally:
         _rmtree(staging, ignore_errors=True)
     return ExtractResult(names=names, entries=guard.count, renamed=guard.renamed, signed=op.signed, signer=signer,
@@ -1494,8 +1663,9 @@ def encrypt_stream(
         compression=v2.COMPRESS_ZSTD if compress else v2.COMPRESS_NONE,
         flags=v2.FLAG_SIGNED if sign_with is not None else 0,
     )
-    out.write(header.to_bytes())
-    enc = EncryptingWriter(out, header.payload_key(dek))
+    sink = _WriteAll(out)
+    sink.write(header.to_bytes())
+    enc = EncryptingWriter(sink, header.payload_key(dek))
     if sign_with is not None:
         enc.digest = hashlib.sha256()
     writer = payload.PayloadWriter(enc, compress, threads=workers.resolve_threads(threads))
@@ -1535,8 +1705,9 @@ def decrypt_stream(src: BinaryIO, out: BinaryIO, credentials: Unlock, *,
     else:
         blocks, data = payload.decoded_reader(reader, header.compression)
     total = 0
+    sink = _WriteAll(out)
     while chunk := data.read(1 << 20):
-        out.write(chunk)
+        sink.write(chunk)
         total += len(chunk)
     _finish(reader, blocks)
     key = sign.verify(header, *hasher.finish()) if signed else None
@@ -1550,23 +1721,38 @@ def decrypt_stream(src: BinaryIO, out: BinaryIO, credentials: Unlock, *,
 @contextmanager
 def atomic_output(path: str | os.PathLike[str], *, overwrite: bool = False,
                   split: int | None = None) -> Iterator[BinaryIO]:
-    """Datei (oder mit ``split`` einen Teilesatz) erst nach Erfolg an ihren Platz
-    bringen; bei Fehlern bleiben keine Reste. Beim Überschreiben verschwinden auch
-    Teile, die ein früherer, anders aufgeteilter Container hinterlassen hat."""
+    """Datei (oder mit ``split``, mindestens 1 MiB, einen Teilesatz) erst nach Erfolg an
+    ihren Platz bringen; bei Fehlern bleibt alles wie vorher. Ersetzt ein Container einen
+    früheren, anders aufgeteilten, verschwinden auch dessen Teile."""
+    volumes.check_part_size(split)
     with _atomic_output(Path(path), overwrite=overwrite, split=split) as out:
         yield out
 
 
+def _check_target(path: Path, overwrite: bool, plain: bool = False) -> None:
+    """Kann hier eine neue Datei bzw. ein neuer Container entstehen? Vor jeder Arbeit fragen."""
+    if os.path.isdir(path):
+        raise Tres0rError(f"{path} ist ein Ordner – bitte einen Dateinamen angeben.")
+    taken = (path if os.path.lexists(path) else None) if plain else volumes.occupied_by(path)
+    if taken is not None and not overwrite:
+        raise Tres0rError(f"{taken} existiert bereits.")
+
+
 @contextmanager
-def _atomic_output(path: Path, *, overwrite: bool, split: int | None,
-                   like: os.stat_result | None = None) -> Iterator[BinaryIO]:
-    """Wie ``atomic_output``; ``like``: Rechte und Besitzer der Datei, die ersetzt wird."""
+def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
+                   like: os.stat_result | None = None, replaces: Sequence[Path] = (),
+                   plain: bool = False) -> Iterator[BinaryIO]:
+    """Wie ``atomic_output``; ``like``: Rechte und Besitzer der Datei, die ersetzt wird,
+    ``replaces``: alle Teile des Satzes, der umgeschrieben wird.
+
+    ``plain``: Es entsteht kein Container, sondern eine gewöhnliche Datei (Entschlüsseltes, eine
+    Identität). Dann zählt nur dieser eine Pfad: "bericht.001" ist etwas anderes als "bericht" –
+    womöglich gerade der Teilesatz, aus dem entschlüsselt wird."""
     def prepare(tmp: Path) -> None:
         if like is not None:
             _adopt_owner_and_mode(tmp, like)
 
-    if volumes.exists(path) and not overwrite:
-        raise Tres0rError(f"{path} existiert bereits.")
+    _check_target(path, overwrite, plain)
     if split and not overwrite and (left := volumes.existing_parts(path)):
         raise Tres0rError(f"{left[0]} existiert bereits (Rest eines früheren Teilesatzes?) – beim Lesen "
                           "gehörte die Datei zum neuen Container.")  # vor dem Packen melden, nicht danach
@@ -1575,9 +1761,7 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None,
         writer = volumes.VolumeWriter(path, split)
         try:
             yield writer
-            writer.commit(overwrite, prepare)
-            if overwrite and os.path.lexists(path):
-                path.unlink()  # vorher eine einzelne Datei gleichen Namens
+            writer.commit(overwrite, prepare, replaces)
             _forget_journal(path)
             _fsync_dir(parent)
         except BaseException:
@@ -1592,12 +1776,14 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None,
             f.flush()
             os.fsync(f.fileno())
         prepare(tmp)
-        # vorher ein Teilesatz gleichen Namens (auch ein unvollständiger)?
-        stale = volumes.existing_parts(path) if overwrite and os.path.lexists(volumes.part_name(path, 1)) else []
+        # Nur ein Container ersetzt einen Container (samt Teilen und Journal) – wer hier etwas
+        # anderes schreibt, meint genau diese eine Datei.
+        replaces = not plain and volumes._is_container_start(tmp)
+        old_set = volumes.own_parts(path) if overwrite and replaces else []
         os.replace(tmp, path)
-        for old in stale:
-            old.unlink(missing_ok=True)
-        _forget_journal(path)
+        volumes.remove_replaced(old_set)
+        if replaces:
+            _forget_journal(path)
         _fsync_dir(parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -1665,7 +1851,8 @@ def _rewrite_header(path: Path, header: AnyHeader, new_header: bytes, check_spac
         check_free_space(parent, total, "die geänderte Kopie")
     counter = _tracker(progress, "kopieren", total - header.header_len)
     with _atomic_output(base or path, overwrite=True, split=volumes.part_size_of(path),
-                        like=os.stat(volumes.part_name(base, 1) if base else path)) as dst:
+                        like=os.stat(volumes.part_name(base, 1) if base else path),
+                        replaces=volumes.parts_of(base) if base else ()) as dst:
         src, _ = volumes.open_read(path)
         with src:  # vor dem Ersetzen schließen (Windows!)
             dst.write(new_header)
@@ -1831,7 +2018,8 @@ class _NameGuard:
         self.windows = windows
         self.selective = selective  # nur ausgewählte Einträge (only) im Datenstrom: Hardlink-Ziele fehlen evtl.
         self._hardlink_copies: list[str] = []
-        self._failed_symlinks: list[tuple[str, str]] = []  # (Pfad im Staging, Ziel)
+        self._failed_symlinks: list[tuple[str, str, str]] = []  # (Pfad im Staging, Ziel, Name im Container)
+        self.missing: list[tuple[str, str]] = []  # nach finish(): nicht angelegte Symlinks (Name im Container, Ziel)
         self.want_xattrs, self.want_acls = xattrs, acls
         self.xattrs: list[tuple[str, dict[str, bytes]]] = []  # (Pfad im Staging, Attribute)
         self.now = time.time()
@@ -1854,6 +2042,10 @@ class _NameGuard:
 
     def _target(self, name: str) -> str:
         return os.path.join(self.root, *name.split("/"))
+
+    def place(self, name: str) -> str:
+        """Wo ein Eintrag des Containers auf der Platte liegt (nach Umbenennungen)."""
+        return self._target(self._mapped(name.lstrip("/" + os.sep)))
 
     def __call__(self, member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo:
         first_call = id(member) not in self._seen
@@ -1985,7 +2177,7 @@ class _NameGuard:
             try:
                 os.symlink(member.linkname, path)
             except OSError:
-                self._failed_symlinks.append((member.name, member.linkname))
+                self._failed_symlinks.append((member.name, member.linkname, original))
             return
         source = self._target(member.linkname)
         if not os.path.exists(source):
@@ -2006,8 +2198,8 @@ class _NameGuard:
         """Nach dem Entpacken: Symlinks, die sich nicht anlegen ließen, durch eine Kopie
         ihres Ziels ersetzen (nur Dateien im Container). Gibt Hinweise zurück."""
         root = os.path.realpath(self.root)
-        copied, missing = [], []
-        for name, linkname in self._failed_symlinks:
+        copied: list[str] = []
+        for name, linkname, original in self._failed_symlinks:
             path = self._target(name)
             source = os.path.realpath(os.path.join(os.path.dirname(path), linkname))
             try:
@@ -2018,8 +2210,9 @@ class _NameGuard:
                 shutil.copy2(source, path)
                 copied.append(name)
             else:
-                missing.append(f"{name} -> {linkname}")
+                self.missing.append((original, linkname))
         self._failed_symlinks = []
+        missing = [f"{name} -> {linkname}" for name, linkname in self.missing]
         notes = []
         if self._hardlink_copies:
             notes.append(f"{len(self._hardlink_copies)} Hardlink(s) als eigene Kopie entpackt – das Dateisystem "
@@ -2062,8 +2255,10 @@ def upgrade(
     Läuft als Stream – es entsteht nie Klartext auf der Platte. Passwort und
     Stufe bleiben gleich; neu sind Inhaltsverzeichnis, Header-MAC und optional
     Kompression. Der alte Stream wird vollständig authentifiziert, bevor der neue
-    Container an seinen Platz kommt; ohne ``output`` wird atomar ersetzt.
+    Container an seinen Platz kommt; ohne ``output`` wird atomar ersetzt. ``split``: Teilgröße
+    in Byte (mindestens 1 MiB).
     """
+    volumes.check_part_size(split)
     path = Path(container) if output is not None else _real_file(Path(container))
     target = Path(output) if output is not None else (volumes.base_of(path) or path)
     f, total_size = volumes.open_read(path)
@@ -2091,7 +2286,8 @@ def upgrade(
     entries = 0
     split = split if split is not None else (volumes.part_size_of(path) if output is None else None)
     like = os.stat(volumes.part_name(target, 1) if volumes.base_of(path) else path) if output is None else None
-    with _atomic_output(target, overwrite=output is None, split=split, like=like) as out:
+    old_parts = volumes.parts_of(target) if output is None and volumes.base_of(path) else ()
+    with _atomic_output(target, overwrite=output is None, split=split, like=like, replaces=old_parts) as out:
         f, _ = volumes.open_read(path)
         with f:  # vor dem Ersetzen schließen (Windows!)
             f.seek(header.header_len)
@@ -2172,7 +2368,7 @@ _SALVAGE_ERRORS = (IntegrityError, FormatError, UnsafeArchive, tarfile.TarError,
 
 def _discard(guard: _NameGuard, name: str) -> None:
     """Halb geschriebene Datei eines gescheiterten Eintrags entfernen."""
-    target = guard._target(guard._mapped(name.lstrip("/" + os.sep)))
+    target = guard.place(name)
     if os.path.islink(target) or os.path.isfile(target):
         os.unlink(target)
 
@@ -2187,13 +2383,13 @@ def _salvage_indexed(op: _Opened, index: list[payload.IndexEntry], staging: Path
         try:
             _, data = payload.decoded_reader(access.open_at(entry.offset), op.header.compression)
             payload.skip(data, entry.skip)
-            with tarfile.open(fileobj=data, mode="r|") as tar:
+            with tarfile.open(fileobj=_Interruptible(data, counter), mode="r|") as tar:
                 ti = tar.next()
                 if ti is None or ti.name != entry.name:
                     raise FormatError("Inhaltsverzeichnis zeigt auf den falschen Eintrag.")
                 tar.extractall(staging, members=[ti], filter=guard)
             if entry.kind == "f" and entry.sha256:
-                target = guard._target(guard._mapped(entry.name.lstrip("/" + os.sep)))
+                target = guard.place(entry.name)
                 digest = hashlib.sha256()
                 with open(target, "rb") as f:
                     while chunk := f.read(1 << 20):
@@ -2283,13 +2479,7 @@ def salvage(
                     _merge_tree(part, staging)  # neuere Segmente gewinnen
                 finally:
                     _rmtree(part, ignore_errors=True)
-            names = sorted(os.listdir(staging))
-            conflicts = [n for n in names if os.path.lexists(dest / n)]
-            if conflicts:
-                raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
-            for name in names:
-                os.replace(staging / name, dest / name)
-            result.names = names
+            result.names = _deliver(staging, dest, progress)
         finally:
             _rmtree(staging, ignore_errors=True)
     return result
@@ -2309,6 +2499,7 @@ def _salvage_op(op: _Opened, staging: Path, rename: bool, result: SalvageResult,
         if note not in result.notes:
             result.notes.append(note)
     guard = _NameGuard(staging, rename=rename, windows=os.name == "nt")
+    before = len(result.recovered)
     if index is not None:
         result.used_index = True
         counter = _tracker(progress, "retten", len(index), UNIT_ENTRIES)
@@ -2318,6 +2509,12 @@ def _salvage_op(op: _Opened, staging: Path, rename: bool, result: SalvageResult,
     else:
         _salvage_stream(op, staging, guard, result, progress)
     result.notes += [label + note for note in guard.finish()]
+    # Links entstehen erst zum Schluss oder gar nicht: Was fehlt, ist nicht gerettet
+    absent = {name: linkname for name, linkname in guard.missing}
+    result.recovered[before:] = [name for name in result.recovered[before:]
+                                 if name.lstrip("/" + os.sep) not in absent]
+    result.damaged += [(name, f"im Container unbeschädigt, aber das Zielsystem kann den Symlink auf '{linkname}' "
+                              "nicht anlegen") for name, linkname in absent.items()]
     result.renamed += guard.renamed
 
 
@@ -2411,7 +2608,7 @@ def diff(
     meldet ``times``. Container ohne Zeitstempel (pack --no-times): ``quick``
     hasht dann doch, ``times`` meldet nichts. ``threads``: Dateien parallel hashen.
     """
-    plan = scan(sources, exclude=exclude, ignore_files=ignore_files)
+    plan = scan(sources, exclude=exclude, ignore_files=ignore_files, progress=progress)
     local = {arc: (path, st) for path, arc, st in plan.entries}
     with _open_segments(Path(container), credentials, progress) as ops:
         if ops[0].header.version == 2 and ops[0].header.payload_type == v2.PAYLOAD_RAW:
@@ -2424,9 +2621,9 @@ def diff(
     # Liegt der Container selbst im verglichenen Ordner, hat 'pack' ihn ausgelassen – sonst
     # meldete jeder Vergleich ihn als "neu" und nie "keine Unterschiede".
     own = _Excluder([Path(container)])
-    base = volumes.base_of(Path(container)) or Path(container)
+    is_part = volumes.part_filter(volumes.base_of(Path(container)) or Path(container))
     local = {arc: (path, st) for arc, (path, st) in local.items()
-             if arc in remote or not (own(path, st) or volumes.is_part_of(path, base))}
+             if arc in remote or not (own(path, st) or is_part(path))}
 
     result = DiffResult(quick=quick)
     to_hash: list[tuple[str, Path, payload.IndexEntry, os.stat_result]] = []
@@ -2514,18 +2711,24 @@ class AppendResult:
     issues: list[portability.Issue] = field(default_factory=list)
 
 
-class _WriteAll:
-    """Schreibt immer alles: Ungepufferte Dateien dürfen weniger annehmen als angeboten."""
+def _without_container(sources: Sequence[str | os.PathLike[str]], path: Path) -> list:
+    """``append b.tres0r *`` nennt auch den Container selbst: auslassen, verloren geht dabei nichts."""
+    others = [s for s in sources if not _same_file(Path(s), path)]
+    if sources and not others:
+        raise Tres0rError(f"{path} lässt sich nicht an sich selbst anhängen.")
+    return others
 
-    def __init__(self, raw) -> None:
-        self._raw = raw
 
-    def write(self, data) -> int:
-        view = memoryview(data)
-        done = 0
-        while done < len(view):
-            done += self._raw.write(view[done:])
-        return done
+def _refuse_collisions(present: list[Entry], incoming: list) -> None:
+    """--strict-names beim Anhängen: Neue Namen dürfen auch mit dem Bestand nicht kollidieren."""
+    new = {arc: stat.S_ISDIR(st.st_mode) for _, arc, st in incoming}
+    kept = {e.name: e.kind == "ordner" for e in present if e.name not in new}  # gleicher Name: wird ersetzt
+    _drop_shadowed(kept, {name for name, is_dir in new.items() if not is_dir})
+    issues = [i for i in portability.check_names([*kept.items(), *new.items()])
+              if i.kind == portability.KIND_COLLISION and i.path in new]
+    if issues:
+        raise NameConflict(f"{len(issues)} neue Name(n) kollidieren unter Windows/macOS mit vorhandenen, z. B. "
+                           f"{issues[0].path} mit {issues[0].other} (Groß-/Kleinschreibung oder Unicode-Form).")
 
 
 def append(
@@ -2552,6 +2755,9 @@ def append(
     unberührt. Gleiche Namen: die neue Fassung gilt (list/unpack/mount/diff).
     Absturzsicher über ein Journal neben dem Container; bei einer Exception
     (auch Abbruch) wird die Datei sofort auf den alten Stand gekürzt.
+
+    ``strict_names``: ``NameConflict``, wenn neue Namen nicht überall gültig sind oder sich
+    nur in Schreibweise bzw. Unicode-Form von vorhandenen unterscheiden.
     """
     path = Path(container)
     if volumes.base_of(path) is not None:
@@ -2562,7 +2768,7 @@ def append(
         _require_xattr_support()
     threads = workers.resolve_threads(threads)
     plan = sources if isinstance(sources, Plan) else scan(
-        sources, exclude=exclude, ignore_files=ignore_files, output=path, progress=progress)
+        _without_container(sources, path), exclude=exclude, ignore_files=ignore_files, output=path, progress=progress)
     if strict_names and plan.issues:
         raise NameConflict(f"{len(plan.issues)} Name(n) sind nicht auf allen Systemen gültig, z. B. "
                            f"{plan.issues[0].path}: {plan.issues[0].detail}.")
@@ -2582,7 +2788,11 @@ def append(
         size_before = f.seek(0, io.SEEK_END)
         if _interrupted(path, header, f, size_before):
             raise FormatError(INTERRUPTED)
-        dek, _ = _unlock_tracked(header, credentials, progress)
+        dek, slot = _unlock_tracked(header, credentials, progress)
+        if strict_names:
+            ops = _segment_ops(f, header, dek, slot, size_before) if header.segmented else [
+                _Opened(f, header, dek, slot, size_before - header.header_len)]
+            _refuse_collisions(_list_ops(ops, progress), entries)
         if header.segmented:
             table, _ = segments.read_table(f, size_before, header.header_len, dek, header.stream_nonce)
         else:

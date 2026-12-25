@@ -10,7 +10,9 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .container import SUFFIX
 from .errors import Tres0rError
+from .portability import printable
 
 
 def user_path(text: str) -> Path:
@@ -48,3 +50,22 @@ def describe_path(path: Path) -> tuple[str, int | None]:
         return ("Symlink ohne Ziel" if os.path.islink(path) else "nicht mehr vorhanden"), None
     except OSError as e:
         return f"nicht lesbar ({e.strerror or e})", None
+
+
+def original_of(path: Path) -> Path | None:
+    """Der Name, aus dem ein Container vermutlich entstand: "Projekt.tres0r" -> "Projekt".
+    None ohne diese Endung oder wenn davor nichts steht (ein Container namens ".tres0r")."""
+    stem = path.name[:-len(SUFFIX)] if path.name.endswith(SUFFIX) else ""
+    return path.with_name(stem) if stem else None
+
+
+def skipped_note(skipped: list[str], shown: int = 5) -> str:
+    """Zeilen unter der Erfolgsmeldung, wenn beim Packen etwas ausgelassen wurde (sonst leer).
+    Die CLI warnt je Eintrag; in GUI und TUI stand nur "Erfolgreich gepackt"."""
+    if not skipped:
+        return ""
+    lines = [f"Hinweis: {len(skipped)} ausgelassen, weil keine Datei (FIFO, Socket oder Gerät):",
+             *(f"  {printable(path)}" for path in skipped[:shown])]
+    if len(skipped) > shown:
+        lines.append(f"  … und {len(skipped) - shown} weitere")
+    return "\n" + "\n".join(lines)

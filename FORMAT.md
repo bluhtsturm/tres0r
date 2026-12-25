@@ -261,6 +261,10 @@ drei Ziffern) ist exakt die Byte-Folge eines normalen Containers, in Stücke
 geschnitten. Leser hängen die Teile in Nummernfolge aneinander; eine Lücke ist ein
 Fehler. Das Format selbst kennt keine Teile.
 
+Hinweis: Alle Teile sind gleich groß, nur der letzte kann kleiner sein, und nur Teil 1
+beginnt mit der Kennung `TRS0` (ein späterer mit Wahrscheinlichkeit 2⁻³²). Daran sind
+Dateien und eigenständige Container zu erkennen, die nur wie ein Teil heißen.
+
 ## 9. Inhaltsverzeichnis
 
 `blob` ist zlib-komprimiertes JSON (ASCII; Nicht-ASCII-Zeichen und einzelne
