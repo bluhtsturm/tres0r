@@ -645,7 +645,10 @@ Details: Docstrings in `tres0r/header2.py`, `tres0r/payload.py` und `tres0r/stre
   keine Gerätedateien, keine setuid-Bits.
 * Präparierte Header können keine absurden Argon2-Kosten erzwingen (Obergrenzen).
 * Container und temporäre Dateien entstehen mit Rechten `0600`, geschrieben wird
-  atomar über `os.replace`.
+  atomar über `os.replace`. Beim Ändern (`passwd`, `keys …`) bleiben die Rechte des
+  vorhandenen Containers; über einen Symlink wird die Datei dahinter geändert.
+* Steuerzeichen in Dateinamen erscheinen in CLI und TUI ausgeschrieben (`\x1b`) – ein
+  fremder Container kann das Terminal nicht fernsteuern.
 * **Größen-Padding (Padmé):** Ohne Padding verrät die Containergröße die exakte
   Datenmenge. tres0r füllt nach dem tar-Ende mit Nullbytes auf eine von wenigen
   möglichen Größen auf (im Mittel ca. 1 %, maximal ca. 6 % Overhead; zwischen 1 und

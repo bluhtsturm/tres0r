@@ -5,6 +5,7 @@ import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -835,3 +836,35 @@ def test_help_about_and_quit_in_the_menu(app, tmp_path, project):
     quit_action.trigger()
     assert not window.isVisible()
 
+
+
+def test_odd_values_do_not_break_the_windows(app, tmp_path):
+    """Funde: Ein Zeitstempel nach dem Jahr 9999 (unter Windows: vor 1970) verhinderte das Öffnen;
+    der Zielpfad wurde getrimmt geprüft, aber ungetrimmt verwendet; "/" ließ das Packen scheitern."""
+    window, driver = make(app, tmp_path)
+    times = {"a": 300_000_000_000, "b": 10**18, "c": -(10**11), "d": 1_700_000_000}
+    browse = gui.BrowseWindow(window, tmp_path / "x.tres0r", Credentials(),
+                              [container.Entry(n, 1, "datei", mtime=t) for n, t in times.items()])
+    assert all(browse.items[name].text(2) for name in times)
+    browse.close()
+    window.pack([Path(tmp_path.anchor)])
+    assert any("Laufwerk" in e for e in driver.errors)
+
+    (tmp_path / "q").write_text("q")
+
+    def fill(dialog):
+        dialog.output.setText(f"  {tmp_path / 'ziel.tres0r'}  ")
+        for field in (dialog.passwords.password, dialog.passwords.confirm):
+            field.setText("Ein-langes-Passwort-7")
+        dialog.passwords.online.setChecked(False)
+        dialog._accept()
+        return dialog.result() == QDialog.Accepted
+    driver.handlers["PackDialog"] = fill
+    window.pack([tmp_path / "q"])
+    assert (tmp_path / "ziel.tres0r").exists()
+    dialog = gui.PackDialog(window, [tmp_path / "q"])
+    dialog.passwords.password.setText("x")
+    dialog.passwords.confirm.setText("x")
+    dialog.output.setText("  ")
+    dialog._accept()
+    assert dialog.passwords.strength.text() == "Bitte eine Zieldatei angeben."

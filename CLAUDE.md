@@ -26,6 +26,7 @@ lehnt PyPI als zu ähnlich zu `tresor` ab) – Import und Befehl bleiben `tres0r
 | `kdf.py`, `workers.py`, `progress.py` | Argon2-Stufen und `calibrate`, Hash-Worker/Threads, Fortschritt + `CancelToken` |
 | `mount.py` | FUSE (`ContainerFS` ohne FUSE testbar) |
 | `cli.py`, `tui.py`, `gui.py` | Oberflächen – bauen nur auf der öffentlichen API auf |
+| `frontend.py`, `portability.py` | gemeinsame Helfer von TUI/GUI (Pfade, Zeiten, Auswahl) / Namen: Portabilität, `printable` |
 | `docgen.py` | erzeugt `man/`, `completions/`, `API.md` aus Parser bzw. Code |
 | `pwgen.py` | **Julians unverändertes Original** – nie ändern (Test mit SHA-256); Anpassungen in `passgen.py` |
 
@@ -57,6 +58,7 @@ lehnt PyPI als zu ähnlich zu `tresor` ab) – Import und Befehl bleiben `tres0r
 pip install -e ".[dev,zstd,tui,gui,fido2,mount]" pyflakes
 python -m pytest -q                              # ~1 min
 TRES0R_TEST_CPUS=4 python -m pytest -q           # Mehrkern-Pfade (täuscht os.cpu_count vor)
+python -m pytest -q -n 4                         # mit pytest-xdist auf 4 Kernen ~20 s
 QT_QPA_PLATFORM=offscreen python -m pytest tests/test_gui.py
 HYPOTHESIS_PROFILE=fuzz python -m pytest tests/test_properties.py
 python -m pyflakes $(git ls-files '*.py' | grep -v '^tres0r/pwgen.py$')
@@ -84,6 +86,17 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   mit `ignore_errors` → im Kern `container._rmtree`. Ältere Pythons lokal: `uv venv -p 3.10`.
 * **stdin:** `sys.stdin.readline()` puffert bis zu 8 KiB – liefert stdin Daten, darf kein
   Passwort von dort kommen (`cli._stdin_is_data`), sonst fehlen sie still.
+* **Namen anzeigen:** Dateinamen dürfen ESC und Zeilenumbrüche enthalten, Rich/Textual reichen
+  sie roh durch → CLI `printable`, TUI `_name`/`escape` (das eigene aus `tui.py`, nicht Richs).
+* **Journal (`segments.read_journal`)** immer mit `header` lesen: Ohne ihn gilt ein
+  liegengebliebenes Journal auch für einen neuen Container gleichen Namens.
+* **An Ort und Stelle ändern:** `_real_file` (Symlinks!) und `_rewrite_header`/`_atomic_output`
+  mit `like=` (Rechte), nie `atomic_output` direkt.
+* **`Path.is_file()`** wirft ohne Suchrecht, `expanduser()` bei `~unbekannt`,
+  `datetime.fromtimestamp` nach 9999 (Windows: vor 1970) – in Textual beendet das die App →
+  `frontend.py`.
+* **Einmalige Geheimnisse (Anteile):** Ziel prüfen, *bevor* der Container entsteht, und direkt
+  danach ausgeben – vor jeder Ausgabe, die scheitern kann.
 * **`passgen.Secret`:** `str()` ist absichtlich geschwärzt – immer `.value`.
 * **Passphrasen/Anteile anzeigen:** nie abschneiden, nie nach `-` umbrechen lassen.
   Vorschläge (bis 40 Wörter/128 Zeichen) über `passgen._display_lines`: nur zwischen

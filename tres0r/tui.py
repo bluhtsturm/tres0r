@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from rich.console import Group
-from rich.markup import escape
+from rich.markup import escape as _escape_markup
 from rich.table import Table
 from rich.text import Text
 from textual import on
@@ -28,12 +28,31 @@ from textual.widgets import (Button, DataTable, DirectoryTree, Footer, Header, I
                              Static, Switch, Tree)
 from textual.worker import Worker, WorkerState, get_current_worker
 
-from . import container, hwtoken, keys, passgen
+from . import container, frontend, hwtoken, keys, passgen
 from .errors import Cancelled, Tres0rError, WrongPassword
 from .kdf import LEVELS, calibrate
+from .portability import printable, printable_lines
 from .progress import UNIT_ENTRIES, CancelToken, Monitor, ProgressEvent
 
 LEVEL_CHOICES = [(f"{name} – {LEVELS[name].describe()}", name) for name in LEVELS] + [("auto – ca. 2 s", "auto")]
+
+
+def escape(text: str) -> str:
+    """Text von außen für Rich/Textual: kein Markup, keine Steuerzeichen – beide reichen ESC
+    sonst unverändert ans Terminal durch (Fund: Dateinamen mit Escape-Sequenzen)."""
+    return _escape_markup(printable_lines(text))
+
+
+def _name(text: str) -> str:
+    """Wie ``escape``, für einen einzelnen Namen: auch Zeilenumbrüche ausgeschrieben."""
+    return _escape_markup(printable(text))
+
+
+class FileTree(DirectoryTree):
+    """Dateibaum, der Steuerzeichen in Namen sichtbar macht statt sie auszugeben."""
+
+    def process_label(self, label):
+        return super().process_label(printable(label) if isinstance(label, str) else label)
 
 
 def _size(n: int | None) -> str:
@@ -135,7 +154,7 @@ class ProgressScreen(ModalScreen):
             if event.eta and event.eta >= 1:
                 parts.append(f"noch {_duration(event.eta)}")
         self.query_one("#phase", Label).update(" · ".join(parts))
-        self.query_one("#item", Label).update(escape(event.item or ""))
+        self.query_one("#item", Label).update(_name(event.item or ""))
 
     @on(Worker.StateChanged)
     def _finished(self, event: Worker.StateChanged) -> None:
@@ -200,7 +219,7 @@ class UnlockScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         kinds = ", ".join(sorted({s.description.split(" (")[0] for s in self.info.slots}))
         with Vertical(id="box"):
-            yield Label(f"[b]{escape(self.info.path.name)}[/] entsperren")
+            yield Label(f"[b]{_name(self.info.path.name)}[/] entsperren")
             yield Label(f"Schlüssel im Container: {escape(kinds)}")
             yield Input(placeholder="Passwort oder Wiederherstellungsphrase", password=True, id="password")
             yield Input(placeholder="Keyfile (optional, Pfad)", id="keyfile")
@@ -217,9 +236,9 @@ class UnlockScreen(ModalScreen):
         password = self.query_one("#password", Input).value
         keyfile = self.query_one("#keyfile", Input).value.strip()
         try:
-            keyfiles = [keys.keyfile_secret(Path(keyfile).expanduser())] if keyfile else []
-        except OSError as e:
-            self.notify(escape(f"Keyfile nicht lesbar: {e.strerror or e}"), severity="error")
+            keyfiles = [keys.keyfile_secret(frontend.user_path(keyfile))] if keyfile else []
+        except (OSError, Tres0rError) as e:
+            self.notify(escape(f"Keyfile nicht lesbar: {_describe_error(e)}"), severity="error")
             return
         fido2 = None
         if self.query_one("#fido2", Switch).value:
@@ -255,7 +274,12 @@ class PathScreen(ModalScreen):
     @on(Input.Submitted)
     @on(Button.Pressed, "#ok")
     def _ok(self) -> None:
-        self.dismiss(Path(self.query_one("#path", Input).value).expanduser())
+        try:
+            path = frontend.user_path(self.query_one("#path", Input).value)
+        except Tres0rError as e:
+            self.notify(escape(str(e)), severity="error")
+            return
+        self.dismiss(path)
 
     @on(Button.Pressed, "#abort")
     def action_abort(self) -> None:
@@ -519,9 +543,9 @@ class NewPasswordScreen(ModalScreen):
                 return
             if path:
                 try:
-                    result["keyfile"] = keys.keyfile_secret(Path(path).expanduser())
-                except OSError as e:
-                    self.notify(escape(f"Keyfile nicht lesbar: {e.strerror or e}"), severity="error")
+                    result["keyfile"] = keys.keyfile_secret(frontend.user_path(path))
+                except (OSError, Tres0rError) as e:
+                    self.notify(escape(f"Keyfile nicht lesbar: {_describe_error(e)}"), severity="error")
                     return
             if use_token:
                 result["fido2"] = self.app.token_provider()
@@ -661,7 +685,7 @@ class KeysScreen(Page):
         self.info = container.inspect(self.path)
         for slot in self.info.slots:
             table.add_row(str(slot.index), escape(slot.type), escape(slot.description), key=str(slot.index))
-        self.sub_title = f"{self.path.name} – {len(self.info.slots)} Schlüssel"  # Titel sind reiner Text (Content)
+        self.sub_title = f"{printable(self.path.name)} – {len(self.info.slots)} Schlüssel"  # Titel sind reiner Text (Content)
         # zwei Spalten: passt in 80 Spalten, als Fließtext war der Hinweis rechts abgeschnitten
         grid = Table.grid(padding=(0, 2))
         for _ in range(2):
@@ -794,7 +818,7 @@ class DiffScreen(Page):
         colors = {"neu": "green", "entfernt": "red", "geändert": "yellow", "typ": "magenta", "link": "cyan"}
         for change in self.result.changes:
             color = colors.get(change.status, "white")
-            table.add_row(f"[{color}]{change.status}[/]", escape(change.name), escape(change.detail))
+            table.add_row(f"[{color}]{change.status}[/]", _name(change.name), _name(change.detail))
         verdict = "keine Unterschiede" if self.result.identical else f"{len(self.result.changes)} Unterschied(e)"
         self.sub_title = f"{verdict}, {self.result.unchanged} unverändert"
 
@@ -831,7 +855,7 @@ class BrowseScreen(Page):
         yield Header()
         yield Input(placeholder="Suchen: Textteil oder Muster wie *.jpg – Esc beendet", id="filter", disabled=True)
         with Horizontal():
-            yield Tree(escape(self.path.name), id="contents")
+            yield Tree(_name(self.path.name), id="contents")
             yield Static("Eintrag wählen …", id="entry")
         yield Footer(compact=True)
 
@@ -877,7 +901,7 @@ class BrowseScreen(Page):
                     continue
                 parent = nodes["/".join(parts[:depth - 1])]
                 is_leaf = depth == len(parts) and entry.kind != "ordner"
-                label = escape(parts[depth - 1]) + ("" if is_leaf else "/")
+                label = _name(parts[depth - 1]) + ("" if is_leaf else "/")
                 nodes[key] = parent.add_leaf(label, data=key) if is_leaf else parent.add(label, data=key)
         tree.root.expand_all() if expand else tree.root.expand()
         self.sub_title = f"{len(self.entries)} Einträge"
@@ -887,13 +911,11 @@ class BrowseScreen(Page):
         name = event.node.data
         entry = self.by_name.get(name) if name else None
         if entry is None:
-            self.query_one("#entry", Static).update(f"[b]{escape(name or self.path.name)}[/]")
+            self.query_one("#entry", Static).update(f"[b]{_name(name or self.path.name)}[/]")
             return
-        lines = [f"[b]{escape(entry.name)}[/]", f"Art: {entry.kind}", f"Größe: {_size(entry.size)}"]
+        lines = [f"[b]{_name(entry.name)}[/]", f"Art: {entry.kind}", f"Größe: {_size(entry.size)}"]
         if entry.mtime:
-            from datetime import datetime
-
-            lines.append(f"Geändert: {datetime.fromtimestamp(entry.mtime):%Y-%m-%d %H:%M}")
+            lines.append(f"Geändert: {frontend.timestamp(entry.mtime)}")
         if entry.segment:
             lines.append(f"Segment: {entry.segment} (angehängt)")
         if entry.sha256:
@@ -1083,7 +1105,11 @@ class PackScreen(Page):
         if password != self.query_one("#confirm", Input).value:
             self.notify("Die Passwörter stimmen nicht überein.", severity="error")
             return
-        output = Path(self.query_one("#output", Input).value).expanduser()
+        try:
+            output = frontend.user_path(self.query_one("#output", Input).value)
+        except Tres0rError as e:
+            self.notify(escape(str(e)), severity="error")
+            return
         if container.volumes.exists(output):
             self.notify(escape(f"{output} existiert bereits."), severity="error")
             return
@@ -1156,7 +1182,7 @@ class MainScreen(Page):
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal():
-            yield DirectoryTree(self.start, id="files")
+            yield FileTree(self.start, id="files")
             yield Static("Datei oder Ordner wählen …", id="details")
         yield Footer(compact=True)
 
@@ -1175,19 +1201,19 @@ class MainScreen(Page):
     def select(self, path: Path) -> None:
         self.selected, self.info = path, None
         details = self.query_one("#details", Static)
-        if path.is_file():
+        if os.path.isfile(path):  # nicht Path.is_file(): wirft ohne Suchrecht im Ordner
             try:
                 self.info = container.inspect(path)
             except (Tres0rError, OSError):
                 self.info = None
         if self.info is None:
-            kind = "Ordner" if path.is_dir() else "Datei"
-            size = "" if path.is_dir() else f"\nGröße: {_size(path.stat().st_size)}"
-            details.update(f"[b]{escape(path.name)}[/]\n{kind}{size}\n\n" + _key_hints(
+            kind, bytes_ = frontend.describe_path(path)
+            size = "" if bytes_ is None else f"\nGröße: {_size(bytes_)}"
+            details.update(f"[b]{_name(path.name)}[/]\n{escape(kind)}{size}\n\n" + _key_hints(
                 ("p", "packen (verschlüsseln)"), ("r", "neu laden"), ("?", "Hilfe"), ("q", "beenden")))
             return
         info = self.info
-        lines = [f"[b]{escape(path.name)}[/]", f"tres0r-Container, Format v{info.version}",
+        lines = [f"[b]{_name(path.name)}[/]", f"tres0r-Container, Format v{info.version}",
                  f"Größe: {_size(info.size)}", "Schlüssel:"] + [
             escape(f"  [{s.index}] {s.description}") for s in info.slots]
         if info.signed:
@@ -1221,6 +1247,9 @@ class MainScreen(Page):
             return
         if self.info is not None:
             self.notify("Das ist schon ein Container.", severity="warning")
+            return
+        if not self.selected.name:  # "/" bzw. "C:\\"
+            self.notify("Ein ganzes Laufwerk hat keinen Namen – bitte einen Ordner darin wählen.", severity="warning")
             return
         self.app.push_screen(PackScreen([self.selected]))
 

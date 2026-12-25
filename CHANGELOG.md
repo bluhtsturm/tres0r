@@ -1,5 +1,56 @@
 # Changelog
 
+## Unveröffentlicht
+
+Format und Python-API sind unverändert.
+
+### Behoben – Datenverlust und Sicherheit
+
+* **Neues Backup durch `repair` zerstört:** Blieb nach einem Stromausfall beim Anhängen das
+  Journal liegen und entstand danach ein **neuer** Container gleichen Namens (etwa durch
+  `pack --force` im nächsten Backup-Lauf), galt dieser als „unterbrochen“. Das empfohlene
+  `repair` kürzte ihn auf die Größe des alten und schrieb dessen Kopf hinein – das neue
+  Backup war verloren. Journale gelten jetzt nur noch für genau ihren Container, Schreiben
+  über einen Container entfernt sie, und `repair` prüft den alten Stand, bevor es kürzt.
+* **Verlorene Anteile:** Lagen im Ordner von `--shares-dir` schon Anteile, wurde der Container
+  angelegt (mit `--force` der alte überschrieben) und erst das Speichern scheiterte. Mit
+  `--no-password` war er damit für immer verschlossen. Geprüft wird jetzt vorher; scheitert
+  das Speichern trotzdem, stehen die Anteile auf dem Bildschirm.
+* **`passwd`, `keys …`, `protect` über einen Symlink** änderten nur eine Kopie an der Stelle des
+  Links. Die echte Datei ließ sich weiter mit dem alten Passwort öffnen bzw. blieb
+  ungeschützt, gemeldet wurde Erfolg. Jetzt wird die Datei hinter dem Link geändert.
+* **Container, die sich nicht entpacken ließen:** Ein Symlink auf eine Symlink-Schleife oder
+  „durch“ eine Datei (`datei/x`) ließ `unpack` für das ganze Backup abbrechen.
+* **Steuerzeichen in Dateinamen** gingen in CLI und TUI ungefiltert ans Terminal: Ein fremder
+  Container konnte den Bildschirm löschen, den Fenstertitel ändern oder Zeilen wie „Signatur
+  gültig“ vortäuschen. Sie erscheinen jetzt ausgeschrieben (`\x1b`).
+* **Teilesätze:** Ein übrig gebliebener Teil eines alten Satzes (`….006`) gehörte beim Lesen
+  zum neuen – Packen meldete Erfolg, der Container war unlesbar. Ein eigenständiger Container
+  daneben (`backup.tres0r.2024`) machte den Satz unlesbar und fehlte still, wenn man den
+  Ordner packte. `--force` scheiterte an einem alten Satz mit Lücke.
+* **Voller Datenträger beim Anhängen:** Der Container blieb je nach Zeitpunkt halb beschrieben
+  liegen, statt sofort auf den alten Stand zurückzugehen.
+* **Zu viele Einträge** (Inhaltsverzeichnis über 1 GiB, mehrere Millionen Dateien): Das Packen
+  bricht mit einer Meldung ab, statt einen Container anzulegen, den kein Leser annimmt.
+
+### Behoben
+
+* **TUI-Abstürze:** Cursor auf einem Symlink ohne Ziel oder einer inzwischen gelöschten Datei,
+  Pfade wie `~unbekannt/…`, Einträge mit Zeitstempel nach dem Jahr 9999 (unter Windows: vor
+  1970), Packen von `/`. In der GUI ließ sich ein Container mit solchen Zeitstempeln nicht
+  öffnen, und der Zielpfad wurde getrimmt geprüft, aber ungetrimmt verwendet.
+* **Rechte:** `passwd` und `keys …` setzten einen gemeinsam genutzten Container auf 0600; Rechte
+  und (soweit erlaubt) Besitzer bleiben jetzt erhalten. Neue Container haben weiter 0600.
+* **`diff`** meldete den Container selbst als „neu“, wenn er im gepackten Ordner liegt.
+* **`list` und `diff`** zeigten den alten Inhalt eines Ordners weiter an, den ein späteres
+  Segment durch eine Datei ersetzt; `unpack` und `mount` nicht.
+* **Ordnerzeiten:** Ordner aus mehreren Segmenten bekamen beim Entpacken die aktuelle Zeit.
+* **BOM:** In einer `.tres0rignore` aus einem Windows-Editor griff das erste Muster still
+  nicht; Listen mit Empfängern, Prüfschlüsseln oder Anteilen wurden abgelehnt.
+* **`--json`** ersetzte Bytes in Namen ohne gültiges UTF-8 durch `?`; jetzt `\udcXX`.
+* **HIBP:** Eine mittendrin abgebrochene Antwort gilt als „nicht erreichbar“ statt als
+  unerwarteter Fehler.
+
 ## 1.3.1 – Funde aus einer Durchsicht: stdin, Links beim Entpacken, Segmente
 
 Format und Python-API sind unverändert. FORMAT.md ergänzt (ohne Formatänderung): Grenze
