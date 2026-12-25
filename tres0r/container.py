@@ -452,6 +452,13 @@ def estimate_size(plan: Plan, pad: bool = True) -> int:
     return 2048 + encrypted_size(plain)  # 2048: großzügig für den Header
 
 
+def _certain_size(entries: list[tuple[Path, str, os.stat_result]]) -> int:
+    """Untere Schranke der Containergröße ohne Kompression. Hardlinks fehlen: Ihr Inhalt zählt nur
+    einmal. Unter Windows kennt scandir die Zahl der Links nicht (0), dann hilft nur die Datei selbst."""
+    return sum(st.st_size for path, _, st in entries
+               if stat.S_ISREG(st.st_mode) and (st.st_nlink or os.lstat(path).st_nlink) == 1)
+
+
 def _make_slots(
     dek: bytes,
     password: str | bytes | None,
@@ -694,8 +701,7 @@ def create(
 
     excluder, is_part = _Excluder([output]), volumes.part_filter(output)
     entries = [e for e in plan.entries if not excluder(e[0], e[2]) and not is_part(e[0])]
-    at_least = 0 if compress else sum(st.st_size for _, _, st in entries
-                                      if stat.S_ISREG(st.st_mode) and st.st_nlink == 1)  # Hardlinks zählen nur einmal
+    at_least = _certain_size(entries) if split and overwrite and not compress else 0
     with _atomic_output(output, overwrite=overwrite, split=split, at_least=at_least) as f:
         dek = rng.random_bytes(32)
         kdf_phase = _tracker(progress, "schlüssel")

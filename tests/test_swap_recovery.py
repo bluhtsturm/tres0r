@@ -286,3 +286,21 @@ def test_foreign_file_in_the_way_is_reported_before_packing(tmp_path, monkeypatc
     with pytest.raises(Tres0rError, match=rf"{number:03d} gehört nicht nachweislich"):
         c.create([folder], out, PASSWORD, FAST, split=MIB, overwrite=True)
     assert foreign.read_text() == "fremd" and names(tmp_path) == files
+
+
+@pytest.mark.parametrize("like_windows", [False, True])
+def test_size_known_in_advance_counts_hardlinks_never_twice(tmp_path, like_windows):
+    """Fund der Windows-CI: scandir meldet dort st_nlink 0 – die Schranke war immer 0, und eine
+    fremde Datei im Weg fiel erst nach dem Packen auf."""
+    folder = tmp_path / "Daten"
+    folder.mkdir()
+    (folder / "a").write_bytes(b"x" * 1000)
+    (folder / "b").write_bytes(b"x" * 500)
+    try:
+        os.link(folder / "b", folder / "c")
+    except OSError:
+        pytest.skip("keine Hardlinks")
+    entries = c.scan([folder]).entries
+    if like_windows:  # st_nlink ist das vierte Feld
+        entries = [(path, arc, os.stat_result((*st[:3], 0, *st[4:]))) for path, arc, st in entries]
+    assert c._certain_size(entries) == 1000
