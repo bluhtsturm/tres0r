@@ -1,8 +1,9 @@
 # Changelog
 
-## Unveröffentlicht – Teilesätze: Stromausfall beim Ersetzen, `--force`
+## 1.3.4 – Teilesätze: Stromausfall beim Ersetzen, `--force`
 
-Format und Python-API sind unverändert. Behebt die zwei in 1.3.3 genannten Grenzen.
+Format und Python-API sind unverändert. Betrifft nur aufgeteilte Container (`--split`) und behebt
+die zwei in 1.3.3 genannten Grenzen.
 
 * **Stromausfall beim Ersetzen eines Teilesatzes** (`pack --force`, `passwd`, `keys …`): Alte und neue
   Teile lagen danach gemischt im Ordner und mussten von Hand umbenannt werden. Jetzt hält ein
