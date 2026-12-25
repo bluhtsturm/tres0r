@@ -20,7 +20,7 @@ Container und eingebautem Passphrasen-Generator (pwgen) samt Have-I-Been-Pwned-P
   unabhängigem Referenz-Leser und Testvektoren
 * **Abhängigkeiten:** nur `cryptography`; alles Weitere als optionale Extras
 
-> **Status: 1.3.2.** Getestet unter Linux mit Python 3.10–3.14 (automatische Tests,
+> **Status: 1.3.3.** Getestet unter Linux mit Python 3.10–3.14 (automatische Tests,
 > Fuzzing, Property-Tests). Unter Windows und macOS laufen die automatischen Tests
 > (ohne GUI und FUSE) in der CI ebenfalls durch. Die GUI von Version 1.0 lief im
 > Handtest unter Debian 13 und unter Windows Server 2025 (von PyPI installiert), GUI
@@ -28,8 +28,9 @@ Container und eingebautem Passphrasen-Generator (pwgen) samt Have-I-Been-Pwned-P
 > Neuerungen aus 1.1.0 (Datenleck-Warnung, Passwort-Vorschlag, Abbruch) und 1.2.0
 > (Längenwahl der Vorschläge) sind von Hand bestätigt, die aus 1.3.0 (Erfolgsmeldungen,
 > Hilfe und Beenden, Korrekturen nach dem macOS-Test) unter macOS. Die Korrekturen aus
-> 1.3.1 und 1.3.2 sind automatisch getestet; das Entpacken auf Ziele ohne Links (Windows ohne
-> Symlink-Recht, FAT/exFAT) ist dabei nur simuliert, nicht auf echten Systemen. FIDO2
+> 1.3.1 bis 1.3.3 sind automatisch getestet; das Entpacken auf Ziele ohne Links (Windows ohne
+> Symlink-Recht, FAT/exFAT) und das Ersetzen von Teilesätzen, die ein anderes Programm offen
+> hält, sind dabei nur simuliert, nicht auf echten Systemen. FIDO2
 > ist nur gegen einen Software-Token getestet, noch nicht mit echter Hardware. Eine
 > unabhängige Sicherheitsprüfung (Audit) gab es bisher nicht – siehe
 > [`SECURITY.md`](SECURITY.md).
@@ -396,7 +397,8 @@ abgeschnittener fällt bei der Prüfung auf. Schlüsseländerungen behalten die
 Aufteilung. Größen: `4G`/`700M` (1024er), `650MB` (1000er), mindestens 1 MiB.
 
 `--force` tauscht einen Satz als Ganzes aus: Scheitert das, bleibt der alte. Dafür
-liegen kurz beide nebeneinander. Dateien, die nur ähnlich heißen (`Archiv.2024` neben
+liegen kurz beide nebeneinander. Fällt genau dabei der Strom aus, liegen die alten Teile als
+`.Archiv.tres0r.001.….alt` im Ordner – zum Zurückholen umbenennen, sonst löschen. Dateien, die nur ähnlich heißen (`Archiv.2024` neben
 `Archiv`), gehören nicht dazu; stünde eine dem neuen Satz im Weg, gibt es einen Fehler.
 
 ### Einhängen: mount

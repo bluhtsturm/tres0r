@@ -1,9 +1,14 @@
 # Changelog
 
-## Unveröffentlicht – Funde aus einem externen Review: Überschreiben, Teilesätze, Entpacken
+## 1.3.3 – Datenverlust bei `--force`, Teilesätze, Ausschlussmuster, Entpacken
 
-Format und Python-API sind unverändert. Anlass war ein Review mit 25 Funden; alle ließen sich
-nachstellen. Einige Ursachen reichten weiter als beschrieben, das ist hier mit behoben.
+Format und Python-API sind unverändert. **Aktualisieren empfohlen:** Bis 1.3.2 konnte `--force`
+die Quelle durch einen leeren Container ersetzen und fremde Dateien neben der Ausgabe löschen.
+**Vor dem nächsten Backup beachten:** In Ausschlussmustern mit „/“ gilt `*` jetzt nur noch für eine
+Ordnerebene; Backups können dadurch Dateien enthalten, die bisher fehlten.
+
+Anlass war ein Review mit 25 Funden; alle ließen sich nachstellen. Einige Ursachen reichten
+weiter als beschrieben, das ist hier mit behoben.
 
 ### Behoben – Datenverlust
 
@@ -14,6 +19,8 @@ nachstellen. Einige Ursachen reichten weiter als beschrieben, das ist hier mit b
   auch bei `decrypt` und `protect`. `decrypt daten.001 -o daten --force` löschte sogar
   den Teilesatz, aus dem es las. Gelöscht werden nur noch Teile, die nach Kennung und Größe
   nachweislich zum alten Satz gehören; `decrypt` fasst nur die genannte Datei an.
+  Ausnahme: Bei Namen auf `.tres0r` entfernt `--force --split` weiterhin auch übrige nummerierte
+  Dateien (`x.tres0r.007`), sofern sie keine eigenständigen Container sind.
 * **Teilesatz ersetzen:** Ließ sich ein Teil nicht austauschen (unter Windows etwa, weil ihn ein
   anderes Programm offen hat), blieb ein Gemisch aus altem und neuem Container – beide unlesbar.
   Jetzt bleibt der alte Satz erhalten, bis der neue vollständig ist, und kommt sonst zurück.
