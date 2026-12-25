@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import FAST, PASSWORD
+from test_container_v2 import needs_zstd
 from tres0r import container as c
 from tres0r.errors import Cancelled, InsufficientSpace, NameConflict, Tres0rError
 from tres0r.progress import Monitor
@@ -71,7 +72,7 @@ def test_t11_implicit_link_source_cannot_publish_obsolete_version(tmp_path):
         assert (part / "a").read_bytes() == (full / "a").read_bytes()
 
 
-@pytest.mark.parametrize("operation", ["only", "compressed"])
+@pytest.mark.parametrize("operation", ["only", pytest.param("compressed", marks=needs_zstd)])
 def test_t12_segment_space_follows_selected_plain_files(tmp_path, monkeypatch, operation):
     big, small = tmp_path / "gross", tmp_path / "klein"
     big.write_bytes(b"x" * (3 * MIB))
