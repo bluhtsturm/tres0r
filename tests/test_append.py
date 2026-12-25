@@ -351,3 +351,147 @@ def test_cli_append_repair_info(work, capsys):
     assert main(["repair", str(tmp / "kopie.tres0r"), "--password-file", str(pw), "--json"]) == 0
     assert "in Ordnung" in json.loads(capsys.readouterr().out)["action"]
     assert snapshot(tmp / "neu") == snapshot(tmp / "neu")
+
+
+# --- Journal gehört zu genau einem Container ----------------------------------
+def _old_journal(path, size, header):
+    """So schrieben Versionen bis 1.3.1 das Journal (ohne Stream-Nonce)."""
+    segments.journal_path(path).write_text(json.dumps({"size": size, "header": header and header.hex()}))
+
+
+@pytest.mark.parametrize("fmt", ["neu", "bis 1.3.1", "bis 1.3.1, schon segmentiert"])
+@pytest.mark.parametrize("how", ["ueberschrieben", "geloescht", "hineinkopiert"])
+def test_leftover_journal_never_touches_a_new_container(work, fmt, how):
+    """Fund (Datenverlust): Nach einem Stromausfall beim Anhängen blieb das Journal liegen. Ein
+    neuer Container gleichen Namens galt als "unterbrochen", und das empfohlene 'repair' kürzte
+    ihn auf die Größe des alten und schrieb dessen Kopf hinein – das neue Backup war verloren."""
+    tmp, out = work
+    before = out.read_bytes()
+    header = before[:container.inspect(out).header_len]
+    old_nonce = header[10:26]
+    big = tmp / "wichtig.bin"
+    big.write_bytes(os.urandom(300_000))
+    fresh = pack([big], tmp / "frisch.tres0r")
+    if how == "geloescht":
+        out.unlink()
+
+    def leave_journal():
+        if fmt == "neu":
+            segments.write_journal(out, len(before), header, old_nonce)
+        else:
+            _old_journal(out, len(before), header if fmt == "bis 1.3.1" else None)
+    leave_journal()
+    if how == "hineinkopiert":  # ohne tres0r ersetzt: das Journal bleibt liegen
+        shutil.copy(fresh, out)
+    else:
+        pack([big], out, overwrite=how == "ueberschrieben")
+        assert not segments.journal_path(out).exists()  # beschrieb die ersetzte Datei
+        leave_journal()  # auch wenn es doch liegen bliebe
+    content = out.read_bytes()
+    assert not container.inspect(out).interrupted
+    container.verify(out, PASSWORD)
+    with pytest.raises(Tres0rError):
+        container.repair(out, PASSWORD)
+    assert out.read_bytes() == content
+    container.change_password(out, PASSWORD, "neues-passwort")  # war gesperrt
+    container.verify(out, "neues-passwort")
+
+
+def test_repair_checks_the_old_state_before_cutting(work):
+    """repair kürzte zuerst und merkte erst danach, dass das Journal nicht passt."""
+    tmp, out = work
+    header_len = container.inspect(out).header_len
+    nonce = out.read_bytes()[10:26]
+    with open(out, "ab") as f:
+        f.write(os.urandom(5000))
+    content = out.read_bytes()
+    for header in (b"zu kurz", b"\0" * header_len, content[:header_len - 1] + b"\0"):  # u. a. falsche MAC
+        segments.write_journal(out, header_len + 10, header, nonce)
+        with pytest.raises(FormatError, match="nichts verändert"):
+            container.repair(out, PASSWORD)
+        assert out.read_bytes() == content
+    # schon segmentiert, Journal-Größe zeigt mitten ins Segment: letzte gültige Tabelle statt blind kürzen
+    other = pack([tmp / "alt" / "bild.bin"], tmp / "d.tres0r")
+    add(other, tmp / "neu" / "extra.txt")
+    good = other.read_bytes()
+    with open(other, "ab") as f:
+        f.write(os.urandom(5000))
+    segments.write_journal(other, len(good) - 100, None, good[10:26])
+    assert "letzten gültigen Stand" in container.repair(other, PASSWORD).action
+    assert other.read_bytes() == good
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Symlinks")
+def test_journal_next_to_the_real_file(work):
+    """Über einen Symlink angehängt: Das Journal lag neben dem Link – unter dem echten Namen
+    fiel der Abbruch nicht auf."""
+    tmp, out = work
+    (tmp / "links").mkdir()
+    link = tmp / "links" / "l.tres0r"
+    link.symlink_to(out)
+    assert segments.journal_path(link) == segments.journal_path(out)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_FSIZE")
+def test_full_disk_rolls_back(work):
+    """Fund: War der Datenträger beim Leeren des Schreibpuffers voll, scheiterte in der
+    Fehlerbehandlung das Leeren noch einmal – der Container blieb halb beschrieben liegen."""
+    import resource
+    import signal
+
+    tmp, out = work
+    before = out.read_bytes()
+    probe = tmp / "probe.tres0r"
+    probe.write_bytes(before)
+    growth = container.append(probe, [tmp / "neu"], PASSWORD).added
+    old_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        for room in {0, 1, 100, 8000, growth // 2, growth - 150, growth - 1}:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) + room, hard))
+            with pytest.raises(OSError):
+                container.append(out, [tmp / "neu"], PASSWORD, check_space=False)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+            assert out.read_bytes() == before and not segments.journal_path(out).exists(), room
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, old_handler)
+    add(out, tmp / "neu")
+
+
+# --- Ansicht über Segmente ------------------------------------------------------
+def test_folder_replaced_by_file_hides_its_old_content(tmp_path):
+    """Fund: War ein Ordner im neueren Segment eine Datei, zeigten 'list' und 'diff' seinen
+    alten Inhalt weiter an – 'unpack' und 'mount' nicht. 'diff' meldete ihn als "entfernt"."""
+    item = tmp_path / "n"
+    (item / "tief").mkdir(parents=True)
+    (item / "tief" / "innen.txt").write_text("i")
+    (tmp_path / "n.txt").write_text("bleibt")  # gleicher Anfang, aber nicht darunter
+    out = pack([item, tmp_path / "n.txt"], tmp_path / "c.tres0r")
+    shutil.rmtree(item)
+    item.write_text("jetzt Datei")
+    add(out, item)
+    assert sorted(e.name for e in container.list_contents(out, PASSWORD)) == ["n", "n.txt"]
+    assert container.diff(out, [item, tmp_path / "n.txt"], PASSWORD).identical
+    container.extract(out, tmp_path / "z", PASSWORD)
+    fs = ContainerFS(out, PASSWORD)
+    assert sorted(os.listdir(tmp_path / "z")) == fs.listdir("/") == ["n", "n.txt"]
+    fs.close()
+
+
+def test_merged_folders_keep_their_time(tmp_path):
+    """Fund: Ordner, die in mehreren Segmenten vorkommen, bekamen beim Entpacken die aktuelle Zeit."""
+    folder = tmp_path / "P" / "unter"
+    folder.mkdir(parents=True)
+    (folder / "a").write_text("a")
+    for path in (folder, tmp_path / "P"):
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    out = pack([tmp_path / "P"], tmp_path / "c.tres0r")
+    (folder / "b").write_text("b")
+    for path in (folder, tmp_path / "P"):
+        os.utime(path, (1_100_000_000, 1_100_000_000))
+    add(out, tmp_path / "P")
+    container.extract(out, tmp_path / "z", PASSWORD)
+    for path in (tmp_path / "z" / "P", tmp_path / "z" / "P" / "unter"):
+        assert int(path.stat().st_mtime) == 1_100_000_000
+    assert sorted(os.listdir(tmp_path / "z" / "P" / "unter")) == ["a", "b"]

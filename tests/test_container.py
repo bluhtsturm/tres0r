@@ -435,3 +435,130 @@ def test_change_level(tmp_path, monkeypatch):
     assert container.inspect(out).level == "schnell"
     container.extract(out, tmp_path / "z", "neu")
     assert (tmp_path / "z" / "x.txt").read_text() == "x"
+
+
+# --- Ändern an Ort und Stelle: Symlinks, Rechte -------------------------------------
+@posix_only
+def test_changes_reach_the_file_behind_a_symlink(tmp_path):
+    """Fund: 'passwd link.tres0r' ersetzte nur den Link durch eine geänderte Kopie – die echte
+    Datei ließ sich weiter mit dem alten Passwort öffnen, gemeldet wurde "Passwort geändert"."""
+    (tmp_path / "x").write_text("x")
+    (tmp_path / "echt").mkdir()
+    real = pack([tmp_path / "x"], tmp_path / "echt" / "c.tres0r").path
+    link = tmp_path / "link.tres0r"
+    link.symlink_to(real)
+    container.change_password(link, PASSWORD, "neues-passwort")
+    with pytest.raises(WrongPassword):
+        container.verify(real, PASSWORD)
+    container.add_keys(link, "neues-passwort", password="zweites-passwort", params=FAST)
+    container.remove_key(link, "zweites-passwort", 0)
+    with pytest.raises(WrongPassword):
+        container.verify(real, "neues-passwort")
+    assert link.is_symlink() and os.listdir(tmp_path / "echt") == ["c.tres0r"]
+    container.verify(link, "zweites-passwort")
+
+
+@posix_only
+def test_protect_reaches_the_key_behind_a_symlink(tmp_path):
+    """Fund: 'protect' ließ den ungeschützten Schlüssel hinter dem Symlink liegen."""
+    from tres0r import keys
+
+    real, link = tmp_path / "id.2024", tmp_path / "id.key"  # Name wie ein Containerteil
+    keys.write_identity_file(real, keys.generate_identity())
+    link.symlink_to(real)
+    keys.protect_identity_file(link, "passphrase", FAST)
+    assert link.is_symlink() and keys.is_protected(real) and real.stat().st_mode & 0o777 == 0o600
+
+
+@posix_only
+@pytest.mark.parametrize("split", [None, 1 << 20])
+def test_changes_keep_the_mode(tmp_path, split):
+    """Fund: Nach 'passwd' oder 'keys add-recipient' hatte ein gemeinsam genutzter Container
+    0600 – niemand sonst konnte ihn noch lesen."""
+    (tmp_path / "x").write_bytes(os.urandom(1_500_000))
+    out = pack([tmp_path / "x"], tmp_path / "c.tres0r", split=split).path
+    files = sorted(tmp_path.glob("c.tres0r*"))
+    assert all(f.stat().st_mode & 0o777 == 0o600 for f in files)  # neu: weiterhin nur für den Besitzer
+    for f in files:
+        f.chmod(0o640)
+    container.change_password(out, PASSWORD, "neues-passwort")
+    assert [f.stat().st_mode & 0o777 for f in sorted(tmp_path.glob("c.tres0r*"))] == [0o640] * len(files)
+    container.verify(out, "neues-passwort")
+
+
+@posix_only
+def test_changes_keep_the_owner(tmp_path, monkeypatch):
+    """'sudo tres0r passwd' machte root zum Besitzer. Rechte einer Gruppe bekommt keine andere."""
+    out = tmp_path / "c.tres0r"
+    out.write_bytes(b"x")
+    out.chmod(0o600)
+    st = out.stat()
+    wanted = os.stat_result((0o100660, *st[1:4], 4242, 4343, *st[6:10]))
+    calls = []
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: calls.append((uid, gid)))
+    container._adopt_owner_and_mode(out, wanted)
+    assert calls == [(4242, -1), (-1, 4343)]
+    assert out.stat().st_mode & 0o777 == 0o600  # Gruppe ließ sich (hier) nicht übernehmen
+
+
+def test_diff_ignores_the_container_itself(tmp_path):
+    """Fund: Liegt der Container im gepackten Ordner, meldete jeder Vergleich ihn als "neu"."""
+    root = tmp_path / "P"
+    root.mkdir()
+    (root / "a").write_bytes(os.urandom(1_500_000))
+    for name, split in (("ganz.tres0r", None), ("teile.tres0r", 1 << 20)):
+        out = pack([root], root / name, split=split).path
+        assert container.diff(out, [root], PASSWORD).identical, name
+        for file in root.glob(name + "*"):
+            file.unlink()
+    out = pack([root], root / "c.tres0r").path
+    (root / "neu").write_text("n")
+    assert [(c.name, c.status) for c in container.diff(out, [root], PASSWORD).changes] == [("P/neu", "neu")]
+
+
+def test_lists_saved_with_a_byte_order_mark(tmp_path):
+    """Fund: Windows-Editoren stellen ein BOM voran – das erste Muster einer .tres0rignore griff
+    still nicht, die Datei landete doch im Container; Schlüssellisten wurden abgelehnt."""
+    from tres0r import keys
+
+    root = tmp_path / "P"
+    root.mkdir()
+    (root / "geheim.txt").write_text("g")
+    (root / ".tres0rignore").write_text("\ufeffgeheim.txt\r\n", encoding="utf-8")
+    assert [arc for _, arc, _ in container.scan([root]).entries] == ["P", "P/.tres0rignore"]
+    identity = keys.generate_identity()
+    for text, load in ((keys.public_text(identity), keys.load_recipients),
+                       (keys.encode_identity(identity), keys.load_identities)):
+        file = tmp_path / "liste.txt"
+        file.write_text("\ufeff" + text + "\n", encoding="utf-8")
+        assert len(load(file)) == 1
+
+
+# --- Symlinks, die nirgends hinführen ----------------------------------------------
+@posix_only
+def test_dead_end_links_do_not_spoil_the_backup(tmp_path):
+    """Fund (Zufallstest): Zeigte ein Symlink auf eine Symlink-Schleife oder "durch" eine Datei,
+    ließ sich der ganze Container nicht mehr entpacken – gepackt wurde er ohne Hinweis."""
+    root = tmp_path / "P"
+    (root / "unter").mkdir(parents=True)
+    (root / "datei").write_text("inhalt")
+    links = {"a": "b", "b": "a", "c": "a", "selbst": "selbst", "z": "selbst", "durch": "datei/x",
+             "unter/d": "../a", "unter/e": "../datei/../../P/x/"}
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+    out = pack([root], tmp_path / "c.tres0r").path
+    container.append(out, [root], PASSWORD)
+    for label, action in (("z", container.extract), ("s", container.salvage)):
+        action(out, tmp_path / label, PASSWORD)
+        folder = tmp_path / label / "P"
+        assert (folder / "datei").read_text() == "inhalt"
+        assert {n: os.readlink(folder / n) for n in links} == {n: os.path.normpath(t) for n, t in links.items()}
+
+
+@posix_only
+@pytest.mark.parametrize("target", ["a/../../draussen", "../a/../..", "datei/../../../etc/passwd"])
+def test_dead_end_links_must_not_lead_outside(tmp_path, raw_writer, target):
+    """Die eigene Prüfung für solche Links ist so streng wie data_filter."""
+    bad = tmp_path / "boese.tres0r"
+    raw_writer(bad, make_tar([_link("a", "b"), _link("b", "a"), _file("datei"), _link("link", target)]))
+    assert_extract_fails(bad, tmp_path / "ziel", UnsafeArchive)

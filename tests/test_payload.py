@@ -7,7 +7,7 @@ import zlib
 import pytest
 
 from tres0r import payload
-from tres0r.errors import FormatError, IntegrityError
+from tres0r.errors import FormatError, IntegrityError, Tres0rError
 from tres0r.payload import BlockReader, IndexEntry, PayloadWriter, RandomAccessPayload
 from tres0r.stream import CHUNK_SIZE, ENC_CHUNK_SIZE, DecryptingReader, EncryptingWriter
 
@@ -177,10 +177,15 @@ def test_broken_index_is_rejected(trailer):
 
 
 def test_index_zip_bomb_is_bounded(monkeypatch):
-    monkeypatch.setattr(payload, "MAX_INDEX_JSON", 1000)
     entries = [IndexEntry(f"datei{i}", "f", 0, 0, 0, 0) for i in range(200)]
+    prepared = _with_index(entries)
+    monkeypatch.setattr(payload, "MAX_INDEX_JSON", 1000)
     with pytest.raises(FormatError, match="zu groß"):
-        payload.read_index(_with_index(entries))
+        payload.read_index(prepared)
+    # Fund: Geschrieben wurde so ein Inhaltsverzeichnis trotzdem – das Backup ließ sich
+    # danach weder auflisten noch entpacken. Jetzt scheitert schon das Anlegen.
+    with pytest.raises(Tres0rError, match="Zu viele Einträge"):
+        payload.encode_index(entries)
 
 
 @pytest.mark.skipif(not _available_backends(), reason="kein zstd")

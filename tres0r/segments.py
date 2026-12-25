@@ -204,11 +204,16 @@ class Window:
 
 # --- Journal (Absturzsicherheit beim Anhängen) -------------------------------
 def journal_path(container: Path) -> Path:
+    if container.is_symlink():  # neben der echten Datei – sonst fände es dort niemand
+        container = Path(os.path.realpath(container))
     return container.with_name(f".{container.name}.tres0r-append")
 
 
-def write_journal(container: Path, size: int, header: bytes | None) -> None:
-    data = json.dumps({"size": size, "header": header.hex() if header is not None else None}).encode()
+def write_journal(container: Path, size: int, header: bytes | None, stream_nonce: bytes | None = None) -> None:
+    """Stand vor dem Anhängen festhalten. ``header``: Kopf davor, falls er sich ändert;
+    ``stream_nonce`` bindet das Journal an genau diesen Container (siehe ``read_journal``)."""
+    data = json.dumps({"size": size, "header": header.hex() if header is not None else None,
+                       "nonce": stream_nonce.hex() if stream_nonce is not None else None}).encode()
     path = journal_path(container)
     with open(path, "wb") as f:
         f.write(data)
@@ -216,11 +221,27 @@ def write_journal(container: Path, size: int, header: bytes | None) -> None:
         os.fsync(f.fileno())
 
 
-def read_journal(container: Path) -> dict | None:
+def _belongs(journal: dict, header) -> bool:
+    """Stammt das Journal von diesem Container – oder von einem früheren gleichen Namens?"""
+    if header.version != 2:
+        return False  # an Version 1 lässt sich nichts anhängen
+    nonce, before = journal.get("nonce"), journal.get("header")
+    if not nonce and isinstance(before, str) and before.startswith(v2.MAGIC.hex()):
+        nonce = before[20:52]  # Journale bis 1.3.1: Stream-Nonce steht im alten Kopf (Byte 10–25)
+    if nonce:
+        return nonce == header.stream_nonce.hex()
+    # bis 1.3.1 und schon segmentiert: Das Flag verschwindet nie wieder – fehlt es, ist es ein anderer
+    return bool(before) or header.segmented
+
+
+def read_journal(container: Path, header=None) -> dict | None:
+    """Journal lesen; mit ``header`` nur, wenn es zu diesem Container gehört. Ein nach einem
+    Absturz liegengebliebenes Journal gilt sonst auch für einen neuen Container gleichen
+    Namens: Er war gesperrt, und 'repair' kürzte ihn auf die Größe des alten."""
     try:
         data = json.loads(journal_path(container).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("size"), int):
         return None
-    return data
+    return data if header is None or _belongs(data, header) else None

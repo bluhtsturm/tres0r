@@ -545,7 +545,14 @@ def encode_index(entries: list[IndexEntry]) -> bytes:
     # ensure_ascii: Linux-Dateinamen ohne gültiges UTF-8 enthalten einzelne Surrogate
     # (surrogateescape). Als \\udcXX-Escape bleiben sie im JSON erhalten und kommen
     # beim Lesen unverändert zurück; roh ließen sie sich gar nicht als UTF-8 kodieren.
-    return zlib.compress(json.dumps(doc, ensure_ascii=True, separators=(",", ":")).encode("ascii"), 6)
+    raw = json.dumps(doc, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    blob = zlib.compress(raw, 6)
+    if len(raw) > MAX_INDEX_JSON or len(blob) > MAX_INDEX_BLOB:
+        # Leser lehnen so etwas ab (DoS-Grenze) – lieber jetzt scheitern als ein Backup
+        # anlegen, das sich nicht mehr entpacken lässt
+        raise Tres0rError(f"Zu viele Einträge für einen Container ({len(entries)}): Das Inhaltsverzeichnis "
+                          "überschreitet die Formatgrenze. Bitte auf mehrere Container aufteilen.")
+    return blob
 
 
 def index_trailer(blob: bytes) -> bytes:

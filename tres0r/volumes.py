@@ -65,17 +65,30 @@ def base_of(path: Path) -> Path | None:
     return None
 
 
+def existing_parts(base: Path) -> list[Path]:
+    """Alles, was wie ein Teil von ``base`` heißt, nach Nummer – auch mit Lücken (Reste).
+
+    Nicht dabei sind eigenständige Container daneben, deren Name nur so aussieht
+    ("Steuer.tres0r.2024"): Hinter der ersten Lücke zählt nicht, was mit der
+    Container-Kennung beginnt – ein echter späterer Teil tut das praktisch nie (2^-32).
+    """
+    pattern = re.compile(re.escape(base.name) + r"\.(\d{3,})$")
+    numbers = sorted(n for p in (base.parent if str(base.parent) else Path(".")).iterdir()
+                     if (m := pattern.fullmatch(p.name)) and (n := int(m.group(1))) >= 1
+                     and p.name == part_name(base, n).name)  # "x.0001" ist kein Teil
+    return [part_name(base, n) for i, n in enumerate(numbers, start=1)
+            if n == i or not _is_container_start(part_name(base, n))]
+
+
 def parts_of(base: Path) -> list[Path]:
     """Alle Teile in Reihenfolge; Lücken sind ein Fehler."""
-    pattern = re.compile(re.escape(base.name) + r"\.(\d{3,})$")
-    numbers = sorted(int(m.group(1)) for p in (base.parent if str(base.parent) else Path(".")).iterdir()
-                     if (m := pattern.fullmatch(p.name)))
-    if not numbers or numbers[0] != 1:
+    found = existing_parts(base)
+    if not found or found[0] != part_name(base, 1):
         raise FormatError(f"Teil 1 ({part_name(base, 1).name}) fehlt.")
-    for expected, number in enumerate(numbers, start=1):
-        if number != expected:
+    for expected, part in enumerate(found, start=1):
+        if part != part_name(base, expected):
             raise FormatError(f"Teil {expected} ({part_name(base, expected).name}) fehlt.")
-    return [part_name(base, n) for n in numbers]
+    return found
 
 
 class VolumeReader(io.RawIOBase):
@@ -134,6 +147,13 @@ def open_read(path: str | os.PathLike[str]) -> tuple:
     return io.BufferedReader(reader, buffer_size=1 << 16), reader.size
 
 
+def size_of(path: str | os.PathLike[str]) -> int:
+    """Gesamtgröße eines Containers (einzelne Datei oder Teilesatz)."""
+    f, size = open_read(path)
+    f.close()
+    return size
+
+
 def exists(path: str | os.PathLike[str]) -> bool:
     path = Path(path)
     return os.path.lexists(path) or os.path.lexists(part_name(path, 1))
@@ -142,11 +162,17 @@ def exists(path: str | os.PathLike[str]) -> bool:
 def is_part_of(candidate: Path, output: Path) -> bool:
     """Gehört ``candidate`` zur Ausgabe (Teil oder Temporärdatei)? – damit ein Container
     nicht sich selbst einpackt, wenn er in einem Quellordner liegt."""
+    name = candidate.name  # zuerst der Name: resolve() für jede Datei der Quelle wäre teuer
+    match = re.fullmatch(re.escape(output.name) + r"\.(\d{3,})", name)
+    if not match and not (name.startswith(f".{output.name}.") and name.endswith(".partial")):
+        return False
     if candidate.parent.resolve() != (output.parent if str(output.parent) else Path(".")).resolve():
         return False
-    name = candidate.name
-    return (re.fullmatch(re.escape(output.name) + r"\.\d{3,}", name) is not None
-            or (name.startswith(f".{output.name}.") and name.endswith(".partial")))
+    if not match:
+        return True
+    # "backup.tres0r.2024" (eigenständiger Container) und "….0001" sind keine Teile – sonst fehlten sie still
+    number = int(match.group(1))
+    return name == part_name(output, number).name and (number == 1 or not _is_container_start(candidate))
 
 
 def display_name(path: str | os.PathLike[str]) -> str:
@@ -202,23 +228,22 @@ class VolumeWriter(io.RawIOBase):
             view = view[take:]
         return total
 
-    def commit(self, overwrite: bool) -> list[Path]:
+    def commit(self, overwrite: bool, prepare=None) -> list[Path]:
+        """``prepare``: wird für jeden fertigen Temporärteil vor dem Umbenennen aufgerufen."""
         if self._current is None:
             self._next()  # leerer Inhalt: trotzdem ein Teil
         self._current.flush()
         os.fsync(self._current.fileno())
         self._current.close()
         finals = [part_name(self.base, i) for i in range(1, len(self._temps) + 1)]
+        # Reste eines alten Satzes hinter dem neuen Ende gehörten beim Lesen sonst dazu
+        stale = [p for p in existing_parts(self.base) if p not in finals]
         if not overwrite:
-            existing = [p for p in finals if os.path.lexists(p)]
+            existing = [p for p in finals if os.path.lexists(p)] + stale
             if existing:
                 raise Tres0rError(f"{existing[0]} existiert bereits.")
-        stale = []
-        if overwrite and os.path.lexists(part_name(self.base, 1)):
-            try:
-                stale = [p for p in parts_of(self.base) if p not in finals]
-            except FormatError:
-                stale = []
+        for temp in self._temps if prepare is not None else ():
+            prepare(temp)
         for temp, final in zip(self._temps, finals):
             os.replace(temp, final)
         for old in stale:  # alter Satz hatte mehr Teile
