@@ -84,6 +84,8 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   Testen: `os.link`/`os.symlink` per monkeypatch scheitern lassen.
 * **`shutil.rmtree`** ist bis Python 3.12 rekursiv: ~1000 Ebenen → `RecursionError`, auch
   mit `ignore_errors` → im Kern `container._rmtree`. Ältere Pythons lokal: `uv venv -p 3.10`.
+  Die CI nutzt unter macOS/Windows 3.12.10 – mit älterem `tarfile` (Linkziele nicht
+  vereinfacht, kein `ALLOW_MISSING`) → `uv venv -p 3.12.10`.
 * **stdin:** `sys.stdin.readline()` puffert bis zu 8 KiB – liefert stdin Daten, darf kein
   Passwort von dort kommen (`cli._stdin_is_data`), sonst fehlen sie still.
 * **Namen anzeigen:** Dateinamen dürfen ESC und Zeilenumbrüche enthalten, Rich/Textual reichen
