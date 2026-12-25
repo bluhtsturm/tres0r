@@ -84,7 +84,8 @@ Quellen durchlaufen und festlegen, was in den Container kommt.
 
 * ``exclude`` passt auf Pfade, wie ``tres0r list`` sie zeigt ("Projekt/build").
 * Eine ``.tres0rignore`` direkt in einem Quellordner gilt relativ zu diesem.
-* Explizit angegebene Quellen werden nie ausgeschlossen.
+* Explizit angegebene Quellen werden nie ausgeschlossen. Ist eine davon zugleich
+  ``output``, folgt ein Fehler; innerhalb eines Quellordners wird ``output`` ausgelassen.
 
 ### `plan_sources(sources)`
 
@@ -109,9 +110,9 @@ Bytezahl menschenlesbar (``1536`` -> ``"1.5 KiB"``).
 
 ### `atomic_output(path, *, overwrite=False, split=None)`
 
-Datei (oder mit ``split`` einen Teilesatz) erst nach Erfolg an ihren Platz
-bringen; bei Fehlern bleiben keine Reste. Beim Überschreiben verschwinden auch
-Teile, die ein früherer, anders aufgeteilter Container hinterlassen hat.
+Datei (oder mit ``split``, mindestens 1 MiB, einen Teilesatz) erst nach Erfolg an
+ihren Platz bringen; bei Fehlern bleibt alles wie vorher. Ersetzt ein Container einen
+früheren, anders aufgeteilten, verschwinden auch dessen Teile.
 
 ### `create(sources, output, password, params=None, *, recipients=(), recovery=None, keyfile=None, threshold=None, fido2=None, compress=False, sign_with=None, overwrite=False, progress=None, exclude=None, pad=True, strict_names=False, check_space=True, times=True, xattrs=False, acls=False, threads=None, split=None)`
 
@@ -126,7 +127,8 @@ beim Entpacken gilt dann die aktuelle Zeit). ``xattrs``/``acls`` übernehmen
 user.*-Attribute bzw. POSIX-ACLs (nur Linux). ``threads``: SHA-256 im
 Hintergrund und zstd-Worker (None = automatisch, 1 = aus).
 Geschrieben wird in eine temporäre Datei im Zielordner, die erst nach
-vollständigem Erfolg per atomarem os.replace() umbenannt wird.
+vollständigem Erfolg per atomarem os.replace() umbenannt wird. ``split``: Teilgröße in Byte
+(mindestens 1 MiB) für einen aufgeteilten Container; None = eine Datei.
 
 ### `append(container, sources, credentials, *, exclude=None, ignore_files=True, compress=False, sign_with=None, pad=True, progress=None, strict_names=False, check_space=True, times=True, xattrs=False, acls=False, threads=None)`
 
@@ -136,6 +138,9 @@ Nur die neuen Daten werden verschlüsselt und geschrieben; der Bestand bleibt
 unberührt. Gleiche Namen: die neue Fassung gilt (list/unpack/mount/diff).
 Absturzsicher über ein Journal neben dem Container; bei einer Exception
 (auch Abbruch) wird die Datei sofort auf den alten Stand gekürzt.
+
+``strict_names``: ``NameConflict``, wenn neue Namen nicht überall gültig sind oder sich
+nur in Schreibweise bzw. Unicode-Form von vorhandenen unterscheiden.
 
 ### `inspect(container)`
 
@@ -239,7 +244,8 @@ Container der Formatversion 1 in Version 2 umwandeln.
 Läuft als Stream – es entsteht nie Klartext auf der Platte. Passwort und
 Stufe bleiben gleich; neu sind Inhaltsverzeichnis, Header-MAC und optional
 Kompression. Der alte Stream wird vollständig authentifiziert, bevor der neue
-Container an seinen Platz kommt; ohne ``output`` wird atomar ersetzt.
+Container an seinen Platz kommt; ohne ``output`` wird atomar ersetzt. ``split``: Teilgröße
+in Byte (mindestens 1 MiB).
 
 ### `add_keys(container, credentials, *, password=None, params=None, recovery=None, recipients=(), keyfile=None, fido2=None, check_space=True, progress=None)`
 

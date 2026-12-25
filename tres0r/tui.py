@@ -1131,8 +1131,8 @@ class PackScreen(Page):
 
         def pack() -> None:
             self.app.push_screen(ProgressScreen(
-                "Packen", task, lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge", "Erfolgreich gepackt"),
-                closed)
+                "Packen", task, lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge"
+                                          + frontend.skipped_note(r.skipped), "Erfolgreich gepackt"), closed)
 
         def rejected(why: str) -> None:  # „Trotzdem verwenden? – Nein“: zurück, die Eingaben bleiben
             self.query_one("#strength", Label).update(f"[yellow]{escape(why)}[/]")
@@ -1307,7 +1307,8 @@ class MainScreen(Page):
                 return
             self._with_credentials(lambda credentials: self.app.push_screen(ProgressScreen(
                 "Anhängen", lambda monitor: container.append(path, [source], credentials, progress=monitor),
-                lambda r: f"Segment {r.segment} angehängt: {r.entries} Einträge, +{_size(r.added)}",
+                lambda r: f"Segment {r.segment} angehängt: {r.entries} Einträge, +{_size(r.added)}"
+                          + frontend.skipped_note(r.skipped),
                 "Erfolgreich angehängt"),
                 lambda _r: (self.select(path), self.refresh_files())))
         self.app.push_screen(PathScreen("Welche Datei oder welchen Ordner anhängen?", Path.cwd()), chosen)
@@ -1316,8 +1317,8 @@ class MainScreen(Page):
         if not self._need_container():
             return
         path = self.info.path
-        sibling = path.with_name(path.name[:-len(container.SUFFIX)]) if path.name.endswith(container.SUFFIX) else None
-        default = sibling if sibling is not None and sibling.exists() else Path.cwd()
+        sibling = frontend.original_of(path)
+        default = sibling if sibling is not None and os.path.exists(sibling) else Path.cwd()
 
         def chosen(local: Path | None) -> None:
             if local is None:

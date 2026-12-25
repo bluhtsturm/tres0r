@@ -33,6 +33,11 @@ from .progress import UNIT_ENTRIES, CancelToken, Monitor, ProgressEvent
 LEVEL_CHOICES = [(f"{name} – {LEVELS[name].describe()}", name) for name in LEVELS] + [("auto – ca. 2 s", "auto")]
 
 
+def _skipped_count(result) -> str:
+    """Für die einzeilige Statuszeile; die Namen stehen im Fortschrittsdialog."""
+    return f", {len(result.skipped)} ausgelassen" if result.skipped else ""
+
+
 def _size(n: int | None) -> str:
     return "–" if n is None else container.format_size(n)
 
@@ -1204,10 +1209,11 @@ class MainWindow(QMainWindow):
             extra = {"fido2": fido2} if fido2 is not None else {}
             return container.create(sources, output, password, params, compress=compress, progress=monitor, **extra)
         result = self.run_task("Packen", job, "Erfolgreich gepackt",
-                               lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge")
+                               lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge"
+                                         + frontend.skipped_note(r.skipped))
         if result is not None:
             self.show_info(f"✓ Erfolgreich gepackt: {result.path} – {_size(result.size)}, "
-                           f"{result.entries} Einträge")
+                           f"{result.entries} Einträge" + _skipped_count(result))
             self.select(result.path)
 
     def open(self) -> None:
@@ -1250,10 +1256,11 @@ class MainWindow(QMainWindow):
             return
         result = self.run_task("Anhängen", lambda m: container.append(path, sources, credentials, progress=m),
                                "Erfolgreich angehängt",
-                               lambda r: f"Segment {r.segment}: {r.entries} Einträge, +{_size(r.added)}")
+                               lambda r: f"Segment {r.segment}: {r.entries} Einträge, +{_size(r.added)}"
+                                         + frontend.skipped_note(r.skipped))
         if result is not None:
             self.show_info(f"✓ Erfolgreich angehängt: Segment {result.segment}, {result.entries} Einträge, "
-                           f"+{_size(result.added)}")
+                           f"+{_size(result.added)}" + _skipped_count(result))
             self.select(path)
 
     def diff(self) -> None:
@@ -1261,9 +1268,9 @@ class MainWindow(QMainWindow):
             return
         path = self.info.path
         # Vorschlag wie in der TUI: der gleichnamige Ordner neben dem Container
-        sibling = path.with_name(path.name[:-len(container.SUFFIX)]) if path.name.endswith(container.SUFFIX) else None
+        sibling = frontend.original_of(path)
         local = self.choose_source("Womit vergleichen? (dieselben Pfade wie beim Packen)",
-                                   sibling if sibling is not None and sibling.is_dir() else path.parent)
+                                   sibling if sibling is not None and os.path.isdir(sibling) else path.parent)
         if local is None:
             return
         credentials = self._credentials()

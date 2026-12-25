@@ -357,7 +357,8 @@ tres0r repair Backup.tres0r                                       # nach Stromau
 Neue Dateien kommen als eigenständig verschlüsseltes **Segment** ans Ende – der
 Bestand wird weder gelesen noch neu verschlüsselt, der Aufwand hängt nur von den
 neuen Daten ab. Gleiche Namen: **die neuere Fassung gilt** (`list`, `unpack`,
-`mount`, `diff`); `list --json` zeigt das Segment je Eintrag. `verify` prüft jedes
+`mount`, `diff`), bei Ordnern auch für Zeiten, `--xattrs` und `--acls`; `list --json` zeigt
+das Segment je Eintrag. `verify` prüft jedes
 Segment vollständig; mit `--signer` muss **jedes** Segment gültig signiert sein.
 
 Absturzsicherheit: Ein Journal neben dem Container hält den Stand vorher fest; bei
@@ -393,6 +394,10 @@ Die Teile hintereinander ergeben den normalen Container. Alle Befehle nehmen den
 Basisnamen oder einen Teil; ein fehlender Teil wird mit Nummer gemeldet, ein
 abgeschnittener fällt bei der Prüfung auf. Schlüsseländerungen behalten die
 Aufteilung. Größen: `4G`/`700M` (1024er), `650MB` (1000er), mindestens 1 MiB.
+
+`--force` tauscht einen Satz als Ganzes aus: Scheitert das, bleibt der alte. Dafür
+liegen kurz beide nebeneinander. Dateien, die nur ähnlich heißen (`Archiv.2024` neben
+`Archiv`), gehören nicht dazu; stünde eine dem neuen Satz im Weg, gibt es einen Fehler.
 
 ### Einhängen: mount
 
@@ -430,7 +435,7 @@ lassen.
 ### Skripte, Cron, JSON
 
 Jeder Befehl versteht `--json`: stdout enthält dann genau ein JSON-Objekt, Status
-und Fortschritt entfallen. Bei `pack -g … --json` steht das generierte Geheimnis
+und Fortschritt entfallen, auch bei Bedienfehlern. Bei `pack -g … --json` steht das generierte Geheimnis
 im JSON – diese Ausgabe also nicht loggen.
 
 | Exit-Code | Bedeutung |
@@ -473,7 +478,11 @@ geprüft wird direkt davor und danach.
 build/         "/" am Ende: nur Ordner (samt Inhalt)
 Projekt/docs   mit "/": Pfad, wie ihn `tres0r list` zeigt
 /notizen.txt   führender "/": nur direkt in der Wurzel
+P/**/*.log     "**": beliebig viele Ordner dazwischen, auch keiner
 ```
+
+In Mustern mit "/" steht `*` für einen Namen, nicht für mehrere Ebenen: `P/*.log` trifft
+`P/a.log`, aber nicht `P/alt/a.log`. (Bei `unpack --only` passt `*` weiter auch auf "/".)
 
 Quellen: `-x MUSTER` (mehrfach), `--exclude-from DATEI`, `--exclude-junk`
 (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `__pycache__/`, Office-Sperrdateien …)
@@ -493,7 +502,8 @@ drohen aber Probleme. `pack` warnt vor:
   Unicode-Form (NFC/NFD) unterscheiden – unter Windows/macOS würde die zweite
   Datei die erste **still überschreiben**
 
-`--strict-names` bricht stattdessen ab. Beim Entpacken erkennt tres0r solche
+`--strict-names` bricht stattdessen ab, bei `append` auch, wenn ein neuer Name mit einem im
+Container kollidiert. Beim Entpacken erkennt tres0r solche
 Kollisionen direkt am Dateisystem und bricht ab; mit `--rename` wird umbenannt
 (`datei (1).txt`, unter Windows `CON.txt` → `CON_.txt`). Die Umbenennungen werden
 aufgelistet.

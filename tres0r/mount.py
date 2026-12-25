@@ -135,7 +135,8 @@ class ContainerFS:
         elif entry.kind == "f":
             node.children[leaf] = Node("f", entry.size, mtime, entry, segment=segment)
         elif entry.kind == "l":
-            node.children[leaf] = Node("l", len(entry.link or ""), mtime, link=entry.link or "")
+            link = entry.link or ""  # Größe wie bei lstat in Bytes, nicht in Zeichen
+            node.children[leaf] = Node("l", len(os.fsencode(link)), mtime, link=link)
         elif entry.kind == "h":
             target = self.lookup("/" + (_clean(entry.link or "") or ""), missing_ok=True)
             if target is None or target.kind != "f":

@@ -92,6 +92,13 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   sie roh durch → CLI `printable`, TUI `_name`/`escape` (das eigene aus `tui.py`, nicht Richs).
 * **Journal (`segments.read_journal`)** immer mit `header` lesen: Ohne ihn gilt ein
   liegengebliebenes Journal auch für einen neuen Container gleichen Namens.
+* **Teilesätze (`volumes.py`):** Die Endung beweist nichts – „Bericht.2024“ neben „Bericht“ ist
+  eine fremde Datei. Löschen, Auslassen und Überschreiben nur nach `own_parts` (Kennung in
+  Teil 1, gleiche Größen), nie nach dem Namen. Ein Satz wird nur als Ganzes ersetzt (`_swap_in`).
+* **`_atomic_output`:** Entsteht kein Container (Entschlüsseltes, Identitäten), `plain=True` – sonst
+  gelten die Regeln für Teilesätze, und Nachbardateien geraten in Gefahr.
+* **Quellen:** Ausdrücklich Gewähltes nie still auslassen (`_refuse_output_as_source`). Fehlendes im
+  Backup ist schlimmer als ein Abbruch – auch bei Lesefehlern von Attributen.
 * **An Ort und Stelle ändern:** `_real_file` (Symlinks!) und `_rewrite_header`/`_atomic_output`
   mit `like=` (Rechte), nie `atomic_output` direkt.
 * **`Path.is_file()`** wirft ohne Suchrecht, `expanduser()` bei `~unbekannt`,
@@ -163,6 +170,8 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   3.10 und 3.12 (Linux), nicht unter Windows.
 * 1.3.2: nur automatisch getestet. Besitzer übernehmen nach `sudo tres0r passwd` per monkeypatch,
   voller Datenträger über `RLIMIT_FSIZE`, Stromausfall durch Abbruch an jedem Schreibpunkt simuliert.
+* Nach 1.3.2 (Review-Funde): nur automatisch getestet. Gesperrte Dateien beim Austausch eines
+  Teilesatzes per monkeypatch, nicht mit einem echten Windows-Programm, das eine Datei offen hält.
 * GUI auf echten Desktops: Julian hat sie von Hand ausprobiert – 1.0 unter Debian 13
   (seine Befunde → 1.1.0) und 1.0.1 von PyPI unter Windows Server 2025, beides lief.
   Nicht gezielt geprüft: X11/Wayland, Themes, HiDPI, Drag & Drop, Dateidialoge.

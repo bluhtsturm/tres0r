@@ -1,5 +1,65 @@
 # Changelog
 
+## Unveröffentlicht – Funde aus einem externen Review: Überschreiben, Teilesätze, Entpacken
+
+Format und Python-API sind unverändert. Anlass war ein Review mit 25 Funden; alle ließen sich
+nachstellen. Einige Ursachen reichten weiter als beschrieben, das ist hier mit behoben.
+
+### Behoben – Datenverlust
+
+* **Quelle = Ausgabe:** `pack notiz -o notiz --force` (auch über einen Symlink oder Hardlink)
+  ließ die Quelle still aus und ersetzte sie durch einen leeren Container, mit `--verify` samt
+  Erfolgsmeldung. Jetzt ein Fehler, bevor etwas geschrieben wird.
+* **`--force` löschte fremde Dateien:** Wer `bericht` neu schrieb, verlor `bericht.001` daneben –
+  auch bei `decrypt` und `protect`. `decrypt daten.001 -o daten --force` löschte sogar
+  den Teilesatz, aus dem es las. Gelöscht werden nur noch Teile, die nach Kennung und Größe
+  nachweislich zum alten Satz gehören; `decrypt` fasst nur die genannte Datei an.
+* **Teilesatz ersetzen:** Ließ sich ein Teil nicht austauschen (unter Windows etwa, weil ihn ein
+  anderes Programm offen hat), blieb ein Gemisch aus altem und neuem Container – beide unlesbar.
+  Jetzt bleibt der alte Satz erhalten, bis der neue vollständig ist, und kommt sonst zurück.
+* **Eigenständige Container neben einem Satz** (`satz.003` direkt hinter `satz.002`) galten als
+  dessen Teil: Der Satz war unlesbar, `--force` löschte den Container.
+* **Unvollständige Datenströme:** `encrypt_stream`/`decrypt_stream` prüften nicht, ob das Ziel alles
+  annahm. Bei ungepufferten Zielen (Pipes, `python -u`) fehlten Daten ohne Fehler.
+
+### Behoben – Packen und Anhängen
+
+* **Fehlende Dateien im Container:** `bericht.2024` neben der Ausgabe `bericht` hielt `pack` für
+  einen Teil und ließ es still aus, `diff` verschwieg es. Ebenso fehlten Symlinks, die auf die
+  Ausgabedatei zeigen.
+* **Ausschlussmuster:** `/*.txt` und `Projekt/*.log` schlossen auch Dateien in Unterordnern aus, die
+  dann im Backup fehlten. `*` gilt jetzt für genau eine Ebene. **Wer das bisherige Verhalten
+  will, schreibt `Projekt/**/*.log`** – `**` (beliebig viele Ordner) ist neu.
+* **`--xattrs`/`--acls`:** Ein Lesefehler ließ Attribute still weg; jetzt bricht das Packen ab.
+* **`append --strict-names`** übersah Kollisionen mit Namen, die schon im Container stehen.
+* **`append b.tres0r b.tres0r`** legte ein leeres Segment an; jetzt ein Fehler.
+* **Abbrechen** wirkte beim Durchsuchen der Quellen (`create`, `diff`) nicht, und beim Entpacken
+  einzelner Einträge nicht während der letzten Datei.
+
+### Behoben – Entpacken und Retten
+
+* **Halb verschobene Ergebnisse:** Scheiterte der letzte Schritt (das Verschieben in den Zielordner),
+  blieb ein Teil dort liegen. Jetzt wird alles zurückgenommen, bei `unpack` und `salvage`.
+* **Segmente:** Ordner behielten Attribute und ACLs aus dem ältesten Segment. `unpack --only` konnte
+  neben einem Hardlink dessen Ziel in veralteter Fassung ablegen. Der Platzbedarf war bei
+  `--only` zu hoch, bei komprimierten Segmenten zu niedrig geschätzt.
+* **`salvage`** zählte Symlinks als gerettet, die das Zielsystem nicht anlegen konnte. Sie stehen jetzt
+  mit Grund unter den nicht geretteten (Exit 3).
+* **`mount`** meldete die Größe von Symlinks in Zeichen statt in Bytes.
+
+### Behoben – Teilesätze und Oberflächen
+
+* **Sätze mit Jahreszahl** (`Steuer.2024.001`) ließen sich über `Steuer.2024` nicht öffnen; ein Ordner oder
+  eine Textdatei `satz.2024` daneben machte den Satz `satz` unlesbar.
+* **Viele Teile:** Alle waren gleichzeitig offen – ab etwa 1000 (macOS: 250) scheiterte das Lesen.
+  Jetzt sind es höchstens 16.
+* **Teilgröße:** Die Python-API nahm 0, negative und winzige Werte an. Ein Ordner als Ziel und eine
+  falsche Teilgröße fallen jetzt vor der Passwortabfrage auf, nicht nach dem Packen.
+* **`encrypt --split … -o -`** ignorierte `--split`; jetzt ein Fehler.
+* **`--json`** gab bei Bedienfehlern (unbekannte Option, fehlendes Argument) nur Text auf stderr aus.
+* **GUI und TUI** verschwiegen nach dem Packen und Anhängen ausgelassene FIFOs, Sockets und Geräte;
+  „Vergleichen“ stürzte bei einem Container namens `.tres0r` ab.
+
 ## 1.3.2 – Datenverlust bei `repair` und Anteilen, Symlinks, Teilesätze, TUI-Abstürze
 
 Format und Python-API sind unverändert. **Aktualisieren empfohlen:** Bis 1.3.1 konnte `repair`

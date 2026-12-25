@@ -232,7 +232,7 @@ def protect_identity_file(path: str | os.PathLike[str], passphrase: str, params=
     text = Path(path).read_text(encoding="utf-8-sig")
     _parse_key_text(text, str(path))  # nur gültige Identitätsdateien verschlüsseln
     data = _encrypt_text(text, passphrase, params or LEVELS["stark"])
-    with container.atomic_output(path, overwrite=True) as out:
+    with container._atomic_output(Path(path), overwrite=True, plain=True) as out:  # kein Backup-Container
         out.write(data)
     if os.name == "posix":
         os.chmod(path, 0o600)
