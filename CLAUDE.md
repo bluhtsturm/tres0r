@@ -9,7 +9,7 @@ was getestet ist, was nicht, und Funde offen benennen.
 Verschlüsselte Container für Dateien/Ordner/Datenströme: Argon2id + ChaCha20-Poly1305
 (STREAM, 64-KiB-Chunks), bis zu 16 Keyslots, Ed25519-Signaturen, tar mit
 Inhaltsverzeichnis, optional zstd. CLI, TUI (Textual), GUI (PySide6). Stand:
-1.3.3 (`pyproject.toml`), Lizenz MIT. Paketname auf PyPI: `tres0r-crypt` (`tres0r`
+1.3.4 (`pyproject.toml`), Lizenz MIT. Paketname auf PyPI: `tres0r-crypt` (`tres0r`
 lehnt PyPI als zu ähnlich zu `tresor` ab) – Import und Befehl bleiben `tres0r`.
 
 ## Aufbau
@@ -174,7 +174,7 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   voller Datenträger über `RLIMIT_FSIZE`, Stromausfall durch Abbruch an jedem Schreibpunkt simuliert.
 * 1.3.3 (Review-Funde): nur automatisch getestet. Gesperrte Dateien beim Austausch eines
   Teilesatzes per monkeypatch, nicht mit einem echten Windows-Programm, das eine Datei offen hält.
-* Nach 1.3.3: Stromausfall beim Austausch eines Teilesatzes ist simuliert (Abbruch an jeder Stelle,
+* 1.3.4: Stromausfall beim Austausch eines Teilesatzes ist simuliert (Abbruch an jeder Stelle,
   dazu gut 700 echte Prozesse mit SIGKILL unter Linux), nicht mit echtem Stromausfall geprüft.
 * GUI auf echten Desktops: Julian hat sie von Hand ausprobiert – 1.0 unter Debian 13
   (seine Befunde → 1.1.0) und 1.0.1 von PyPI unter Windows Server 2025, beides lief.
