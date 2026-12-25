@@ -1,8 +1,11 @@
 # Changelog
 
-## Unveröffentlicht
+## 1.3.2 – Datenverlust bei `repair` und Anteilen, Symlinks, Teilesätze, TUI-Abstürze
 
-Format und Python-API sind unverändert.
+Format und Python-API sind unverändert. **Aktualisieren empfohlen:** Bis 1.3.1 konnte `repair`
+ein neues Backup zerstören, wenn am selben Ort einmal ein Anhängen unterbrochen wurde. Wer
+noch 1.3.1 nutzt und „Anhängen wurde unterbrochen“ bei einem **frisch gepackten** Container
+sieht: nicht `repair` ausführen, sondern erst aktualisieren.
 
 ### Behoben – Datenverlust und Sicherheit
 
