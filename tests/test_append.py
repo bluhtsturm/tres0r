@@ -480,6 +480,31 @@ def test_folder_replaced_by_file_hides_its_old_content(tmp_path):
     fs.close()
 
 
+@pytest.mark.parametrize("signed", [False, True])
+def test_only_does_not_bring_back_replaced_content(tmp_path, signed):
+    """Fund: 'unpack --only n/alt.txt' lieferte die alte Datei noch, obwohl ein neueres Segment den
+    Ordner "n" durch eine Datei ersetzt hatte und 'list' sie nicht mehr zeigte."""
+    root = tmp_path / "P"
+    (root / "n").mkdir(parents=True)
+    (root / "n" / "alt.txt").write_text("alt")
+    (root / "bleibt.txt").write_text("bleibt")
+    key = keys.generate_signing_key()
+    options = {"signers": [key.public_key()]} if signed else {}
+    out = pack([root], tmp_path / "c.tres0r", sign_with=key)
+    shutil.rmtree(root / "n")
+    (root / "n").write_text("jetzt Datei")
+    add(out, root, sign_with=key)
+    for pattern in ("P/n/alt.txt", "P/n/*", "*/alt.txt"):
+        with pytest.raises(Tres0rError, match="Kein Eintrag passt"):
+            container.extract(out, tmp_path / "leer", PASSWORD, only=[pattern], **options)
+        assert os.listdir(tmp_path / "leer") == []
+    result = container.extract(out, tmp_path / "z", PASSWORD, only=["*.txt"], **options)
+    assert snapshot(tmp_path / "z") == {"P": None, "P/bleibt.txt": b"bleibt"}
+    assert result.entries == 2  # in beiden Segmenten; alt.txt zählt nicht mehr
+    container.extract(out, tmp_path / "n", PASSWORD, only=["P/n"], **options)
+    assert (tmp_path / "n" / "P" / "n").read_text() == "jetzt Datei"
+
+
 def test_merged_folders_keep_their_time(tmp_path):
     """Fund: Ordner, die in mehreren Segmenten vorkommen, bekamen beim Entpacken die aktuelle Zeit."""
     folder = tmp_path / "P" / "unter"

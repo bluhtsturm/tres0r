@@ -392,6 +392,24 @@ def test_links_fall_back_to_copies_with_index_and_only(tmp_path, monkeypatch):
     assert (tmp_path / "pipe" / "P" / "h").read_text() == "inhalt"
 
 
+@posix_only
+def test_only_with_signer_brings_the_hardlink_target(tmp_path):
+    """Fund (Zufallstest): 'unpack --only P/h' holte das Ziel des Hardlinks dazu, mit --signer
+    brach derselbe Aufruf ab ("nicht mit ausgewählt")."""
+    from tres0r import keys
+
+    src = tmp_path / "P"
+    src.mkdir()
+    (src / "a").write_text("inhalt")
+    os.link(src / "a", src / "h")
+    (src / "z").write_text("anderes")
+    key = keys.generate_signing_key()
+    out = pack([src], tmp_path / "c.tres0r", sign_with=key).path
+    result = container.extract(out, tmp_path / "z", PASSWORD, only=["P/h"], signers=[key.public_key()])
+    assert snapshot(tmp_path / "z") == {"P": None, "P/a": b"inhalt", "P/h": b"inhalt"}
+    assert result.signer and result.entries == 2
+
+
 def test_only_from_stream_names_missing_hardlink_target(tmp_path):
     """Fund: 'cat c.tres0r | tres0r unpack - --only P/h' (bzw. ein v1-Container) meldete
     'Archiv im Container ist defekt: seeking backwards is not allowed'."""
