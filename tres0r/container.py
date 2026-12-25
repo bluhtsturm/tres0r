@@ -986,14 +986,17 @@ def list_contents(
         return list(newest.values())
 
 
+def _replaced_folder(name: str, replaced: set[str]) -> str:
+    """Oberster Ordner von ``name``, der in ``replaced`` steht – sonst leer."""
+    parts = name.split("/")
+    return next((p for i in range(1, len(parts)) if (p := "/".join(parts[:i])) in replaced), "")
+
+
 def _drop_shadowed(older: dict, replaced: set[str]) -> None:
     """Ist ein Ordner in einem neueren Segment eine Datei (oder ein Link), gilt auch sein
     früherer Inhalt nicht mehr – 'unpack' und 'mount' ersetzen ihn ebenfalls ganz."""
     for name in list(older):
-        parent = name.rpartition("/")[0]
-        while parent and parent not in replaced:
-            parent = parent.rpartition("/")[0]
-        if parent:
+        if _replaced_folder(name, replaced):
             del older[name]
 
 
@@ -1272,6 +1275,24 @@ def _merge_tree(src: Path, dst: Path) -> None:
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
+def _drop_replaced(part: Path, chosen: list[str], replaced: set[str]) -> int:
+    """Aus dem entpackten Segment löschen, was unter einem inzwischen ersetzten Ordner liegt.
+    Gibt zurück, wie viele der gewählten Einträge das waren."""
+    folders = [folder for name in chosen if (folder := _replaced_folder(name, replaced))]
+    for folder in set(folders):
+        target = part.joinpath(*folder.split("/"))
+        if target.is_dir() and not target.is_symlink():
+            _rmtree(target)
+        above = folder.rpartition("/")[0]
+        while above and above not in chosen:  # nur für den Inhalt angelegte Ordner nicht leer zurücklassen
+            try:
+                part.joinpath(*above.split("/")).rmdir()
+            except OSError:
+                break  # nicht leer oder schon weg
+            above = above.rpartition("/")[0]
+    return len(folders)
+
+
 def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, rename: bool, check_space: bool,
                       only, signers, xattrs: bool, acls: bool) -> ExtractResult:
     if check_space:
@@ -1281,11 +1302,18 @@ def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, ren
     result = ExtractResult(names=[], entries=0, renamed=[], signed=True)
     seen = set()
     try:
-        for op in ops:
+        # Ohne only räumt _merge_tree ersetzte Ordner weg. Mit only wurde die Datei, die an ihre
+        # Stelle trat, womöglich gar nicht gewählt – dann käme der alte Inhalt wieder zum Vorschein.
+        indexes = [op.read_index() or [] for op in ops] if only else []
+        for number, op in enumerate(ops):
             part = Path(tempfile.mkdtemp(prefix=".tres0r-segment-", dir=dest))
             try:
                 one = _extract_opened(op, part, progress=progress, rename=rename, check_space=False, only=only,
                                       signers=signers, xattrs=xattrs, acls=acls, require_match=False)
+                if only:
+                    replaced = {e.name for newer in indexes[number + 1:] for e in newer if e.kind != "d"}
+                    chosen = [indexes[number][i].name for i in _select(indexes[number], only)]
+                    one.entries -= _drop_replaced(part, chosen, replaced)
                 _merge_tree(part, merged)
             finally:
                 _rmtree(part, ignore_errors=True)
@@ -1365,6 +1393,7 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
     positions = _select(index, only) if (index is not None and only) else None
     if positions == [] and require_match:
         raise Tres0rError("Kein Eintrag passt zu: " + ", ".join(only))
+    wanted = None if positions is None else set(positions)
     if signers:
         positions = None  # Signaturprüfung braucht den ganzen Stream
     if check_space:
@@ -1378,7 +1407,19 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
     dest.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".tres0r-", dir=dest))
     guard = _NameGuard(staging, rename=rename, windows=os.name == "nt", xattrs=xattrs, acls=acls,
-                       selective=bool(only) and positions is None)  # mit Index: _select holt Hardlink-Ziele
+                       selective=bool(only) and wanted is None)  # mit Index: _select holt Hardlink-Ziele
+
+    def picked(tar):
+        """Auswahl beim vollständigen Lesen – mit Inhaltsverzeichnis dieselbe wie beim Springen."""
+        for i, ti in enumerate(tar):
+            if wanted is None:
+                if _matches(ti.name, only):
+                    yield ti
+            elif i in wanted:
+                if ti.name != index[i].name:
+                    raise FormatError(f"Inhaltsverzeichnis passt nicht zum Archiv bei '{ti.name}'.")
+                yield ti
+
     warnings: list[str] = []
     try:
         try:
@@ -1392,7 +1433,7 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
                 guard.on_member = op.item
                 with tarfile.open(fileobj=data, mode="r|") as tar:
                     tar.errorlevel = max(tar.errorlevel, 1)
-                    members = tar if not only else (ti for ti in tar if _matches(ti.name, only))
+                    members = picked(tar) if only else tar
                     # "data"-Filter (im Guard): keine absoluten Pfade, kein "..", keine
                     # Links nach außen, keine Gerätedateien, keine setuid-Bits.
                     tar.extractall(staging, members=members, filter=guard)

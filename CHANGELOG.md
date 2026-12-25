@@ -44,6 +44,8 @@ Format und Python-API sind unverändert.
 * **`diff`** meldete den Container selbst als „neu“, wenn er im gepackten Ordner liegt.
 * **`list` und `diff`** zeigten den alten Inhalt eines Ordners weiter an, den ein späteres
   Segment durch eine Datei ersetzt; `unpack` und `mount` nicht.
+* **`unpack --only`** lieferte den alten Inhalt eines so ersetzten Ordners weiterhin. Zusammen mit
+  `--signer` brach es bei einem Hardlink ab, statt dessen Ziel dazuzuholen wie ohne `--signer`.
 * **Ordnerzeiten:** Ordner aus mehreren Segmenten bekamen beim Entpacken die aktuelle Zeit.
 * **BOM:** In einer `.tres0rignore` aus einem Windows-Editor griff das erste Muster still
   nicht; Listen mit Empfängern, Prüfschlüsseln oder Anteilen wurden abgelehnt.
