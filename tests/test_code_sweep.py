@@ -27,6 +27,8 @@ def symlink(target, link, folder=False):
     try:
         os.symlink(target, link, target_is_directory=folder)
     except (OSError, NotImplementedError):
+        if os.environ.get("GITHUB_ACTIONS"):
+            raise  # dort gehen sie auch unter Windows – sonst bliebe der einzige echte Test dafür still aus
         pytest.skip("Symlinks nicht erlaubt")
 
 
@@ -405,7 +407,8 @@ def test_start_folder(tmp_path):
     """Fund: 'tres0r gui ~unbekannt' endete im Traceback, ein Tippfehler zeigte einen leeren Baum."""
     (tmp_path / "datei").write_text("x")
     assert frontend.start_folder(None) is None and frontend.start_folder(tmp_path) == tmp_path
-    for wrong, text in (("~gibtesnicht-xyz", "Benutzerordner"), (tmp_path / "fehlt", "gibt es nicht"),
+    # Windows rät bei unbekannten Benutzern "C:\\Users\\NAME", statt zu scheitern
+    for wrong, text in (("~gibtesnicht-xyz", "Benutzerordner|gibt es nicht"), (tmp_path / "fehlt", "gibt es nicht"),
                         (tmp_path / "datei", "kein Ordner")):
         with pytest.raises(Tres0rError, match=text):
             frontend.start_folder(wrong)
