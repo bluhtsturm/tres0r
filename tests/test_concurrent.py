@@ -202,8 +202,8 @@ def test_threads_of_one_program_exclude_each_other(tmp_path, packed):
 WORKER = """
 import sys, time
 sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2])
-from conftest import FAST, PASSWORD
-from tres0r import container
+from conftest import PASSWORD
+from tres0r import container, keys
 from tres0r.errors import Tres0rError
 out, extra, kind, start = sys.argv[3:7]
 time.sleep(max(0, float(start) - time.time()))
@@ -211,7 +211,7 @@ try:
     if kind == "append":
         container.append(out, [extra], PASSWORD)
     else:
-        container.add_keys(out, PASSWORD, password=kind, params=FAST)
+        container.add_keys(out, PASSWORD, recipients=[keys.generate_identity().public_key()])
     print("ok")
 except Tres0rError as e:
     print("belegt" if "anderen tres0r-Vorgang" in str(e) else f"unerwartet: {e}")
