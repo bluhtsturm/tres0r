@@ -20,7 +20,7 @@ Container und eingebautem Passphrasen-Generator (pwgen) samt Have-I-Been-Pwned-P
   unabhängigem Referenz-Leser und Testvektoren
 * **Abhängigkeiten:** nur `cryptography`; alles Weitere als optionale Extras
 
-> **Status: 1.3.4.** Getestet unter Linux mit Python 3.10–3.14 (automatische Tests,
+> **Status: 1.3.5.** Getestet unter Linux mit Python 3.10–3.14 (automatische Tests,
 > Fuzzing, Property-Tests). Unter Windows und macOS laufen die automatischen Tests
 > (ohne GUI und FUSE) in der CI ebenfalls durch. Die GUI von Version 1.0 lief im
 > Handtest unter Debian 13 und unter Windows Server 2025 (von PyPI installiert), GUI
@@ -28,7 +28,7 @@ Container und eingebautem Passphrasen-Generator (pwgen) samt Have-I-Been-Pwned-P
 > Neuerungen aus 1.1.0 (Datenleck-Warnung, Passwort-Vorschlag, Abbruch) und 1.2.0
 > (Längenwahl der Vorschläge) sind von Hand bestätigt, die aus 1.3.0 (Erfolgsmeldungen,
 > Hilfe und Beenden, Korrekturen nach dem macOS-Test) unter macOS. Die Korrekturen aus
-> 1.3.1 bis 1.3.4 sind automatisch getestet; das Entpacken auf Ziele ohne Links (Windows ohne
+> 1.3.1 bis 1.3.5 sind automatisch getestet; das Entpacken auf Ziele ohne Links (Windows ohne
 > Symlink-Recht, FAT/exFAT) und das Ersetzen von Teilesätzen, die ein anderes Programm offen
 > hält, sind dabei nur simuliert, nicht auf echten Systemen, ebenso Stromausfälle. FIDO2
 > ist nur gegen einen Software-Token getestet, noch nicht mit echter Hardware. Eine

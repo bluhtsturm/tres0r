@@ -1,6 +1,6 @@
 # Changelog
 
-## Unveröffentlicht – gleichzeitiges Ändern, Entpacken mit ACLs, Links nach außen
+## 1.3.5 – gleichzeitiges Ändern, Entpacken mit ACLs, Links nach außen
 
 Das Format ist unverändert. Python-API: `Plan`, `CreateResult` und `AppendResult` haben das neue Feld
 `outside_links`. **Aktualisieren empfohlen**, wenn mehrere Programme oder Fenster denselben Container ändern
