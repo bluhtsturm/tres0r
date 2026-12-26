@@ -257,7 +257,7 @@ def part_filter(output: Path) -> Callable[[Path], bool]:
     Quellordner liegt. Alles andere gehört in den Container, auch wenn es ähnlich heißt."""
     numbered = re.compile(re.escape(output.name) + r"\.\d{3,}")
     temporary = re.compile(r"\." + re.escape(output.name) + r"((\.\d{3,})?\.([a-z0-9_]{8}\.partial|[0-9a-f]{8}\.alt)"
-                           r"|\.tres0r-(append|swap))")
+                           r"|\.tres0r-(append|swap|lock))")
     folder = (output.parent if str(output.parent) else Path(".")).resolve()
     own: set[str] | None = None
 
@@ -445,7 +445,7 @@ class _Swap:
                         return None  # Namen entstehen nur aus Nummer und Kürzel, nie aus dem Journal
                     place = cls._place(base, number)
                     entries[kind].append((place.with_name(f".{place.name}.{token}.{suffix}"), place, fingerprint))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             return None
         return cls(base, **entries)
 

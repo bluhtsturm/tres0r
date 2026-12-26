@@ -40,7 +40,7 @@ Stabil sind die Namen in `__all__` der Module unten. In allen 1.x-Versionen gilt
 
 **Intern** (ohne Zusage, auch in Unterversionen änderbar): alle übrigen Module
 (`container`, `header`, `header2`, `stream`, `payload`, `sign`, `segments`,
-`volumes`, `kdf`, `workers`, `portability`, `exclude`, `padding`, `rng`, `cli`,
+`volumes`, `locking`, `kdf`, `workers`, `portability`, `exclude`, `padding`, `rng`, `cli`,
 `docgen`, `pwgen`, `tui`, `gui`) und alle Namen mit führendem `_`. Was davon gebraucht wird,
 ist über `tres0r` erreichbar.
 

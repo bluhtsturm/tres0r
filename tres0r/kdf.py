@@ -7,6 +7,7 @@ identisch; eine "schwächere Verschlüsselung" gibt es bewusst nicht.
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -154,7 +155,7 @@ def calibrate(
 
     ``target_seconds``: Zielzeit; ``max_memory_kib``: Speichergrenze; ``lanes``: Parallelität (p); ``timer``: Messfunktion (für Tests).
     """
-    if target_seconds <= 0:
+    if not 0 < target_seconds < math.inf:  # auch nan
         raise ValueError("Zielzeit muss positiv sein.")
     cap = max(MIN_MEMORY_KIB, min(max_memory_kib, MAX_MEMORY_KIB))
     available = available_memory()

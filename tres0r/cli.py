@@ -41,7 +41,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from . import __version__, container, hwtoken, keys, passgen, portability, pwgen, shamir, volumes
+from . import __version__, container, hwtoken, keys, locking, passgen, portability, pwgen, shamir, volumes
 from .errors import (
     Cancelled,
     FormatError,
@@ -255,7 +255,10 @@ def _password_candidates(spec: str) -> list[str]:
     Passwort. Die zweite Form dient nur dem Entsperren von Containern und
     Schlüsseldateien, die frühere Versionen damit angelegt haben.
     """
-    text = sys.stdin.readline() if spec == "-" else Path(spec).read_text(encoding="utf-8")
+    try:
+        text = sys.stdin.readline() if spec == "-" else portability.read_text(spec, encoding="utf-8")
+    except UnicodeDecodeError:
+        raise Tres0rError("Das Passwort von stdin ist kein gültiges UTF-8.") from None
     lines = text.splitlines()
     line = lines[0] if lines else ""
     password = line.removeprefix(_BOM)
@@ -326,7 +329,7 @@ def _credentials(args: argparse.Namespace, info: container.ContainerInfo | None 
     keyfiles = [keys.keyfile_secret(path) for path in (getattr(args, "keyfile", None) or [])]
     shares = [shamir.parse_share(text) for text in (getattr(args, "share", None) or [])]
     for path in getattr(args, "shares_file", None) or []:
-        shares += [shamir.parse_share(line) for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
+        shares += [shamir.parse_share(line) for line in portability.read_text(path).splitlines()
                    if line.strip() and not line.strip().startswith("#")]
     fido2 = _fido2_provider() if getattr(args, "fido2", False) else None
     if args.password_file:
@@ -661,6 +664,17 @@ def _exclude_rules(args: argparse.Namespace) -> ExcludeRules:
     return rules
 
 
+def _report_outside_links(ui: Ui, links: list[str], limit: int = 10) -> None:
+    if not links:
+        return
+    ui.warn(f"{len(links)} Symlink(s) zeigen aus dem Container hinaus – 'tres0r unpack' lehnt ihn deshalb ab:")
+    for link in links[:limit]:
+        ui.status(printable(f"  {link}"))
+    if len(links) > limit:
+        ui.status(f"  ... und {len(links) - limit} weitere")
+    ui.status("  Besser mit --exclude weglassen. Alles andere holen sonst 'tres0r salvage' und 'unpack --only' heraus.")
+
+
 def _report_issues(ui: Ui, issues: list[portability.Issue], limit: int = 10) -> None:
     if not issues:
         return
@@ -683,11 +697,14 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
         raise Tres0rError("Bei mehreren Quellen bitte -o/--output angeben.")
     split = volumes.parse_size(args.split) if args.split else None
     taken = volumes.occupied_by(output)
-    if taken is not None and not args.force and not taken.is_dir():
+    if taken is not None and not args.force and not os.path.isdir(taken):
         raise Tres0rError(f"{taken} existiert bereits (--force zum Überschreiben).")
     container._check_target(output, args.force, split=split)
-    if args.force and (finished := volumes.finish_swap(output)) is not None:
-        ui.status(finished[1])
+    if args.force:
+        with locking.exclusive(output):
+            finished = volumes.finish_swap(output)
+        if finished is not None:
+            ui.status(finished[1])
     if args.compress:
         container.payload._require_zstd()
 
@@ -700,6 +717,7 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
               f" -> Container höchstens ca. {fmt(estimate)}")
     for skipped in plan.skipped:
         ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {printable(skipped)}")
+    _report_outside_links(ui, plan.outside_links)
     _report_issues(ui, plan.issues)
     if args.strict_names and plan.issues:
         raise NameConflict("Abbruch wegen --strict-names (Details siehe oben).")
@@ -727,7 +745,7 @@ def cmd_pack(args: argparse.Namespace, ui: Ui) -> int:
     ui.data.update(path=str(result.path), size=result.size, entries=result.entries,
                    level=args.level if setup["password"] is not None else None, compressed=args.compress,
                    padding=result.padding, excluded=result.excluded, skipped=result.skipped,
-                   slots=result.slots, name_issues=[i.to_dict() for i in result.issues],
+                   slots=result.slots, outside_links=result.outside_links, name_issues=[i.to_dict() for i in result.issues],
                    signer=keys.public_text(setup["sign_with"]) if setup["sign_with"] else None)
 
     if args.verify:
@@ -918,6 +936,7 @@ def cmd_append(args: argparse.Namespace, ui: Ui) -> int:
                           ignore_files=not args.no_ignore_file, output=args.container)
     for skipped in plan.skipped:
         ui.warn(f"Übersprungen (FIFO/Socket/Gerätedatei): {printable(skipped)}")
+    _report_outside_links(ui, plan.outside_links)
     _unlock_status(ui, info, args)
     try:
         result = container.append(args.container, plan, creds, compress=args.compress, sign_with=signing_key,
@@ -929,7 +948,7 @@ def cmd_append(args: argparse.Namespace, ui: Ui) -> int:
     ui.out(f"{result.path}: Segment {result.segment} angehängt ({result.entries} Einträge, "
            f"+{fmt(result.added)}, jetzt {fmt(result.size)})")
     ui.data.update(path=str(result.path), segment=result.segment, entries=result.entries,
-                   added=result.added, size=result.size)
+                   added=result.added, size=result.size, outside_links=result.outside_links)
     return EXIT_OK
 
 

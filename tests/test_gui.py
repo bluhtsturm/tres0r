@@ -670,7 +670,7 @@ def test_tables_without_second_numbering(app, tmp_path, project):
     diff = gui.DiffDialog(window, "x", container.diff(out, [project], PASSWORD))
     assert not diff.table.verticalHeader().isVisible()
     browse = gui.BrowseWindow(window, out, Credentials(passwords=[PASSWORD]), container.list_contents(out, PASSWORD))
-    assert browse.items["Projekt/notiz.txt"].toolTip(0) == "Projekt/notiz.txt"
+    assert browse.items["Projekt/notiz.txt"].toolTip(0) == "<qt>Projekt/notiz.txt</qt>"
     assert browse.tree.header().sectionResizeMode(2) == gui.QHeaderView.ResizeToContents  # Datum nie gekürzt
     assert browse.tree.isColumnHidden(3)  # keine Segmente
     for widget in (dialog, diff, browse):
@@ -868,3 +868,74 @@ def test_odd_values_do_not_break_the_windows(app, tmp_path):
     dialog.output.setText("  ")
     dialog._accept()
     assert dialog.passwords.strength.text() == "Bitte eine Zieldatei angeben."
+
+
+# --- Durchgang nach 1.3.4 -------------------------------------------------------------------------------
+def test_names_from_a_container_are_harmless_everywhere(app, tmp_path):
+    """Fund: Die GUI zeigte Steuerzeichen und Zeichen, die die Leserichtung umkehren, roh an, und ein
+    Tooltip deutete einen Pfad wie "<b>x</b>" als HTML."""
+    evil = "P/<b>x</b>\u202egpj.exe\n!"
+    entry = container.Entry(name=evil, kind="datei", size=1, mtime=0)
+    window, driver = make(app, tmp_path)
+    browse = gui.BrowseWindow(window, tmp_path / "c", Credentials(passwords=[PASSWORD]), [entry])
+    item = browse.items[evil]
+    assert item.text(0) == "b>\\u202egpj.exe\\x0a!" and item.data(0, Qt.UserRole) == evil
+    assert item.toolTip(0) == "<qt>P/&lt;b&gt;x&lt;/b&gt;\\u202egpj.exe\\x0a!</qt>"
+    result = container.DiffResult(changes=[container.DiffEntry(evil, "neu", "")])
+    diff = gui.DiffDialog(window, "x", result)
+    assert "\u202e" not in diff.table.item(0, 1).text()
+    window = gui.MainWindow(tmp_path)
+    window.show_info(f"Hinweis: {evil}")
+    assert "\u202e" not in window.statusBar().currentMessage()
+    for widget in (browse, diff, window):
+        widget.close()
+
+
+@pytest.mark.parametrize("kind", ["add_recovery", "add_shares"])
+def test_new_secret_is_shown_even_if_the_list_cannot_be_refreshed(app, tmp_path, project, monkeypatch, kind):
+    """Fund: Scheiterte danach das Neuladen der Liste, war die Phrase im Container, aber nie zu sehen."""
+    out = container.create([project], tmp_path / "k.tres0r", PASSWORD, FAST).path
+    window, driver = make(app, tmp_path)
+    dialog = gui.KeysDialog(window, out, Credentials(passwords=[PASSWORD]))
+    shown = []
+    driver.handlers["SecretsDialog"] = lambda d: shown.append(d.items) or True
+    driver.handlers["ask_text"] = lambda question: "2/2"
+
+    def refresh():
+        raise PermissionError(13, "Keine Berechtigung")
+    monkeypatch.setattr(dialog, "refresh", refresh)
+    getattr(dialog, kind)()
+    assert len(shown) == 1 and any("nicht lesbar" in text for text in driver.infos)
+    assert len(container.inspect(out).slots) == 2
+    dialog.close()
+
+
+def test_drop_returns_before_any_dialog(app, tmp_path, project, monkeypatch):
+    """Ein Dialog im Drop-Ereignis hielte das Programm an, aus dem gezogen wurde (Windows, X11)."""
+    from PySide6.QtCore import QMimeData, QUrl
+
+    window, driver = make(app, tmp_path)
+    dropped = []
+    monkeypatch.setattr(window, "dropped", dropped.append)
+
+    class Event:
+        def mimeData(self):
+            data = QMimeData()
+            data.setUrls([QUrl.fromLocalFile(str(project))])
+            self.keep = data
+            return data
+    window.dropEvent(Event())
+    assert dropped == []
+    app.processEvents()
+    assert [[os.path.normcase(p) for p in paths] for paths in dropped] == [[os.path.normcase(project)]]
+
+
+def test_outside_links_are_mentioned_after_packing(app, tmp_path, project):
+    try:
+        (project / "py").symlink_to(os.path.abspath(sys.executable))
+    except OSError:
+        pytest.skip("Symlinks nicht erlaubt")
+    window, driver = make(app, tmp_path)
+    driver.handlers["PackDialog"] = lambda d: (fill_passwords(d.passwords), True)[1]
+    window.pack([project])
+    assert "zeigen aus dem Container hinaus" in driver.progress[-1].outcome.text()

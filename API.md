@@ -18,7 +18,7 @@ Stabil sind die Namen in `__all__` der Module unten. In allen 1.x-Versionen gilt
 
 **Intern** (ohne Zusage, auch in Unterversionen änderbar): alle übrigen Module
 (`container`, `header`, `header2`, `stream`, `payload`, `sign`, `segments`,
-`volumes`, `kdf`, `workers`, `portability`, `exclude`, `padding`, `rng`, `cli`,
+`volumes`, `locking`, `kdf`, `workers`, `portability`, `exclude`, `padding`, `rng`, `cli`,
 `docgen`, `pwgen`, `tui`, `gui`) und alle Namen mit führendem `_`. Was davon gebraucht wird,
 ist über `tres0r` erreichbar.
 
@@ -288,6 +288,7 @@ Ergebnis von scan(): was in den Container käme.
 * `skipped: list[str]`
 * `excluded: int`
 * `issues: list[portability.Issue]`
+* `outside_links: list[str]`
 
 ### `ContainerInfo` (Datenklasse)
 
@@ -319,7 +320,7 @@ SlotInfo(index: 'int', type: 'str', description: 'str', level: 'str | None' = No
 
 ### `CreateResult` (Datenklasse)
 
-CreateResult(path: 'Path', entries: 'int', size: 'int', padding: 'int' = 0, skipped: 'list[str]' = <factory>, excluded: 'int' = 0, issues: 'list[portability.Issue]' = <factory>, slots: 'list[str]' = <factory>, shares: 'list' = <factory>)
+CreateResult(path: 'Path', entries: 'int', size: 'int', padding: 'int' = 0, skipped: 'list[str]' = <factory>, excluded: 'int' = 0, issues: 'list[portability.Issue]' = <factory>, slots: 'list[str]' = <factory>, shares: 'list' = <factory>, outside_links: 'list[str]' = <factory>)
 
 * `path: Path`
 * `entries: int`
@@ -330,10 +331,11 @@ CreateResult(path: 'Path', entries: 'int', size: 'int', padding: 'int' = 0, skip
 * `issues: list[portability.Issue]`
 * `slots: list[str]`
 * `shares: list`
+* `outside_links: list[str]`
 
 ### `AppendResult` (Datenklasse)
 
-AppendResult(path: 'Path', segment: 'int', entries: 'int', size: 'int', added: 'int', skipped: 'list[str]' = <factory>, excluded: 'int' = 0, issues: 'list[portability.Issue]' = <factory>)
+AppendResult(path: 'Path', segment: 'int', entries: 'int', size: 'int', added: 'int', skipped: 'list[str]' = <factory>, excluded: 'int' = 0, issues: 'list[portability.Issue]' = <factory>, outside_links: 'list[str]' = <factory>)
 
 * `path: Path`
 * `segment: int`
@@ -343,6 +345,7 @@ AppendResult(path: 'Path', segment: 'int', entries: 'int', size: 'int', added: '
 * `skipped: list[str]`
 * `excluded: int`
 * `issues: list[portability.Issue]`
+* `outside_links: list[str]`
 
 ### `Entry` (Datenklasse)
 

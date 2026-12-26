@@ -240,7 +240,7 @@ def read_journal(container: Path, header=None) -> dict | None:
     Namens: Er war gesperrt, und 'repair' kürzte ihn auf die Größe des alten."""
     try:
         data = json.loads(journal_path(container).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: präpariertes, tief verschachteltes JSON
         return None
     if not isinstance(data, dict) or not isinstance(data.get("size"), int):
         return None

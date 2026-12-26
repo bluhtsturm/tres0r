@@ -26,6 +26,16 @@ def user_path(text: str) -> Path:
         raise Tres0rError(f"Den Benutzerordner '{text.split(os.sep)[0]}' gibt es hier nicht.") from None
 
 
+def start_folder(folder: str | os.PathLike[str] | None) -> Path | None:
+    """Der Ordner aus ``tres0r gui ORDNER``: Einen, den es nicht gibt, zeigten die Oberflächen als leer."""
+    if not folder:
+        return None
+    path = user_path(os.fspath(folder))
+    if not os.path.isdir(path):
+        raise Tres0rError(f"{folder} ist kein Ordner." if os.path.lexists(path) else f"{folder} gibt es nicht.")
+    return path
+
+
 def timestamp(mtime: int) -> str:
     """Änderungszeit zum Anzeigen. ``datetime.fromtimestamp`` scheitert an Jahren nach 9999
     und unter Windows schon an allem vor 1970."""
@@ -59,13 +69,15 @@ def original_of(path: Path) -> Path | None:
     return path.with_name(stem) if stem else None
 
 
-def skipped_note(skipped: list[str], shown: int = 5) -> str:
-    """Zeilen unter der Erfolgsmeldung, wenn beim Packen etwas ausgelassen wurde (sonst leer).
-    Die CLI warnt je Eintrag; in GUI und TUI stand nur "Erfolgreich gepackt"."""
-    if not skipped:
-        return ""
-    lines = [f"Hinweis: {len(skipped)} ausgelassen, weil keine Datei (FIFO, Socket oder Gerät):",
-             *(f"  {printable(path)}" for path in skipped[:shown])]
-    if len(skipped) > shown:
-        lines.append(f"  … und {len(skipped) - shown} weitere")
-    return "\n" + "\n".join(lines)
+def pack_notes(result, shown: int = 5) -> str:
+    """Zeilen unter der Erfolgsmeldung nach dem Packen bzw. Anhängen, wenn etwas ausgelassen wurde oder
+    beim Entpacken Ärger macht (sonst leer). Die CLI warnt; in GUI und TUI stand nur "Erfolgreich gepackt"."""
+    lines = []
+    for title, names in (("ausgelassen, weil keine Datei (FIFO, Socket oder Gerät)", result.skipped),
+                         ("Symlink(s) zeigen aus dem Container hinaus – beim Entpacken wird er deshalb abgelehnt",
+                          result.outside_links)):
+        if names:
+            lines += [f"Hinweis: {len(names)} {title}:", *(f"  {printable(name)}" for name in names[:shown])]
+        if len(names) > shown:
+            lines.append(f"  … und {len(names) - shown} weitere")
+    return "".join("\n" + line for line in lines)

@@ -530,7 +530,7 @@ def _entry(raw) -> IndexEntry:
     valid = (
         isinstance(name, str)
         and isinstance(kind, str) and kind in KINDS
-        and all(_is_int(v) and v >= 0 for v in (size, offset, skip))
+        and all(_is_int(v) and 0 <= v <= 1 << 63 for v in (size, offset, skip))  # mehr fasst keine Datei
         and _is_int(mtime)
         and (sha256 is None or (isinstance(sha256, str) and len(sha256) == 64 and set(sha256) <= _HEX))
         and (link is None or isinstance(link, str))

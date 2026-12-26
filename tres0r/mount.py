@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import header2 as v2
 from . import payload, segments, sign, volumes
-from .container import INTERRUPTED, Unlock, _index_kind, _interrupted, _safe_mtime, _unlock
+from .container import Unlock, _index_kind, _interrupted, _refuse_interrupted, _safe_mtime, _unlock
 from .errors import FormatError, Tres0rError
 from .header2 import read_header
 
@@ -59,7 +59,7 @@ class ContainerFS:
         try:
             self.header = read_header(self._file)
             if _interrupted(Path(container), self.header, self._file, total):
-                raise FormatError(INTERRUPTED)
+                _refuse_interrupted(Path(container))
             dek, _ = _unlock(self.header, credentials)
             if self.header.version == 2 and self.header.payload_type == v2.PAYLOAD_RAW:
                 raise Tres0rError("Rohdaten-Container enthalten keine Dateien.")
@@ -219,9 +219,13 @@ class _Reader:
         with self._fs._lock:
             try:
                 return self._read(offset, size)
-            except tarfile.TarError as e:
+            except BaseException as e:
+                # Der Datenstrom steht jetzt irgendwo. Nach einem vorübergehenden Lesefehler (Netzlaufwerk)
+                # läse der nächste Versuch sonst an der falschen Stelle weiter – falsche Daten ohne Fehler.
                 self._source = None
-                raise FormatError(f"Archiv im Container ist defekt: {e}") from None
+                if isinstance(e, tarfile.TarError):
+                    raise FormatError(f"Archiv im Container ist defekt: {e}") from None
+                raise
 
     def _read(self, offset: int, size: int) -> bytes:
         if self._source is None or offset < self._pos:
@@ -252,7 +256,7 @@ def mount(container: str | os.PathLike[str], mountpoint: str | os.PathLike[str],
     except (ImportError, OSError) as e:
         raise Tres0rError(f"Einhängen braucht fusepy und libfuse/macFUSE ({e}). "
                           "Installieren: pip install 'tres0r-crypt[mount]' und z. B. apt install libfuse2t64") from None
-    if not Path(mountpoint).is_dir():
+    if not os.path.isdir(mountpoint):
         raise Tres0rError(f"Einhängepunkt {mountpoint} ist kein Ordner.")
     fs = ContainerFS(container, credentials)
 

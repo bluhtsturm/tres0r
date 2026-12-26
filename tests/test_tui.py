@@ -1081,3 +1081,57 @@ def test_odd_input_does_not_end_the_app(tmp_path):
             await pilot.pause()
             assert isinstance(app.screen, tui.PathScreen)  # Meldung statt Absturz, Eingabe bleibt
     run(scenario, tmp_path)
+
+
+# --- Durchgang nach 1.3.4 -------------------------------------------------------------------------------
+def test_new_secret_is_shown_even_if_the_list_cannot_be_refreshed(project, tmp_path, monkeypatch):
+    """Fund: Scheiterte danach das Neuladen der Liste, beendete das die App – die Phrase war im
+    Container, aber nie zu sehen."""
+    out = container.create([project], tmp_path / "k.tres0r", PASSWORD, FAST).path
+    real = container.inspect
+
+    async def scenario(app, pilot):
+        app.select(out)
+        await pilot.press("k")
+        await unlock(app, pilot)
+        await finish_progress(app, pilot)
+        await showing(app, pilot, tui.KeysScreen)
+
+        def locked(path):
+            raise PermissionError(13, "Keine Berechtigung")
+        monkeypatch.setattr(container, "inspect", locked)
+        await pilot.press("w")
+        await finish_progress(app, pilot)
+        await showing(app, pilot, tui.SecretsScreen)
+        phrase = app.screen.items[0][1]
+        monkeypatch.setattr(container, "inspect", real)
+        container.check_credentials(out, phrase)
+    run(scenario, tmp_path)
+
+
+def test_unreadable_container_closes_the_key_list(project, tmp_path):
+    out = container.create([project], tmp_path / "k.tres0r", PASSWORD, FAST).path
+
+    async def scenario(app, pilot):
+        out.unlink()  # verschwand, während das Passwort eingegeben wurde
+        app.push_screen(tui.KeysScreen(out, keys.Credentials(passwords=[PASSWORD])))
+        await showing(app, pilot, tui.MainScreen)
+    run(scenario, tmp_path)
+
+
+def test_append_from_a_locked_folder_is_only_an_error(project, tmp_path, monkeypatch):
+    """Fund: Path.exists() wirft ohne Suchrecht im Ordner – die App endete im Traceback."""
+    out = container.create([project], tmp_path / "k.tres0r", PASSWORD, FAST).path
+
+    def locked(self, **kw):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    async def scenario(app, pilot):
+        app.select(out)
+        await pilot.press("a")
+        await showing(app, pilot, tui.PathScreen)
+        monkeypatch.setattr(Path, "exists", locked)
+        app.screen.dismiss(tmp_path / "zu" / "datei")
+        await until(pilot, lambda: any("gibt es nicht" in str(n.message) for n in app._notifications))
+        monkeypatch.undo()
+    run(scenario, tmp_path)

@@ -1,10 +1,10 @@
 {
  "tres0r": {
-  "AppendResult": "dataclass(path: Path; segment: int; entries: int; size: int; added: int; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>)",
+  "AppendResult": "dataclass(path: Path; segment: int; entries: int; size: int; added: int; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>; outside_links: list[str] = <factory>)",
   "CancelToken": "class(self) -> 'None' | cancel(self) -> 'None'; cancelled (property); check(self) -> 'None'",
   "Cancelled": "exception(Tres0rError)",
   "ContainerInfo": "dataclass(path: Path; kdf: KdfParams | None; level: str | None; size: int; version: int = 1; header_len: int = 107; payload_type: str = 'tar'; compression: str | None = None; has_index: bool = False; slots: list[SlotInfo] = <factory>; signed: bool = False; volumes: int = 1; segmented: bool = False; interrupted: bool = False) | payload_size (property)",
-  "CreateResult": "dataclass(path: Path; entries: int; size: int; padding: int = 0; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>; slots: list[str] = <factory>; shares: list = <factory>)",
+  "CreateResult": "dataclass(path: Path; entries: int; size: int; padding: int = 0; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>; slots: list[str] = <factory>; shares: list = <factory>; outside_links: list[str] = <factory>)",
   "Credentials": "dataclass(passwords: list[str | bytes] = <factory>; identities: list[X25519PrivateKey] = <factory>; prompt: Callable[[], str] | None = None; keyfiles: list[bytes] = <factory>; shares: list = <factory>; fido2: Callable | None = None) | coerce(cls, value: 'Credentials | str | bytes | None') -> 'Credentials'; password_candidates(self) -> 'list[str | bytes]'",
   "DEFAULT_LEVEL": "'normal'",
   "DecryptResult": "dataclass(bytes: int; signed: bool = False; signer: str | None = None)",
@@ -25,7 +25,7 @@
   "LEVEL_HINTS": "{'normal': 'Guter Kompromiss für die meisten Rechner', 'schnell': 'Öffnen in Sekundenbruchteilen, geringer RAM-Bedarf', 'stark': 'Maximaler Schutz gegen Passwort-Raten, braucht 1 GiB RAM beim Öffnen'}",
   "Monitor": "class(self, callback: 'Callable[[ProgressEvent], None] | None' = None, cancel: 'CancelToken | None' = None, interval: 'float' = 0.1) -> 'None'",
   "NameConflict": "exception(Tres0rError)",
-  "Plan": "dataclass(entries: list[tuple[Path, str, os.stat_result]] = <factory>; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>) | dirs (property); files (property); total_bytes (property)",
+  "Plan": "dataclass(entries: list[tuple[Path, str, os.stat_result]] = <factory>; skipped: list[str] = <factory>; excluded: int = 0; issues: list[portability.Issue] = <factory>; outside_links: list[str] = <factory>) | dirs (property); files (property); total_bytes (property)",
   "ProgressEvent": "dataclass(phase: str; done: int; total: int | None; item: str | None = None; rate: float | None = None; eta: float | None = None; unit: str = 'bytes'; finished: bool = False) | fraction (property)",
   "RepairResult": "dataclass(action: str; size: int)",
   "SUFFIX": "'.tres0r'",

@@ -26,6 +26,7 @@ from typing import Sequence
 
 from . import pwgen
 from .errors import HibpUnavailable
+from .portability import read_text
 
 PASSWORD_MIN_LEN = pwgen.MIN_PW_LENGTH
 PASSWORD_MAX_LEN = pwgen.MAX_PW_LENGTH
@@ -87,7 +88,7 @@ def load_wordlist(lang: str = "de") -> tuple[str, ...]:
 def load_wordlist_file(path: str | Path) -> tuple[str, ...]:
     """Eigene Liste laden – gleiches Format wie pwgen ('würfel<TAB>wort' oder nur 'wort')."""
     words = []
-    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+    for line in read_text(path).splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             words.append(_nfc(line.split()[-1]))

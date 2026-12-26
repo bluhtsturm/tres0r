@@ -1,5 +1,53 @@
 # Changelog
 
+## Unveröffentlicht – gleichzeitiges Ändern, Entpacken mit ACLs, Links nach außen
+
+Das Format ist unverändert. Python-API: `Plan`, `CreateResult` und `AppendResult` haben das neue Feld
+`outside_links`. **Aktualisieren empfohlen**, wenn mehrere Programme oder Fenster denselben Container ändern
+können (etwa ein Backup-Skript, das sich selbst überholt).
+
+### Behoben – Datenverlust
+
+* **Gleichzeitiges Ändern:** Änderten zwei Vorgänge denselben Container (`append`, `passwd`, `keys …`,
+  `repair`, `upgrade`, `pack --force`), meldeten oft beide Erfolg – danach fehlte eine Änderung, oder der
+  Container war beschädigt. Im Versuch mit zwei Prozessen verlor `append` in 79 von 79 Läufen einen
+  Anhang, 20-mal war der Container danach beschädigt. Jetzt bricht der zweite mit „wird gerade von
+  einem anderen tres0r-Vorgang geändert“ ab. Ändert ein Programm ohne diese Sperre den Container,
+  während der Schlüssel abgeleitet wird, fällt das vor dem Speichern auf. Während eines laufenden
+  Anhängens raten `verify` & Co. nicht mehr zu `repair`.
+* **`pack` ohne `--force`** ersetzte eine Datei, die erst während des Packens unter dem Zielnamen
+  entstand. Jetzt wird vor dem Umbenennen noch einmal nachgesehen.
+
+### Behoben – Entpacken und Packen
+
+* **`unpack --acls`** scheiterte als gewöhnlicher Benutzer am ganzen Container, wenn die ACL eines Ordners dem
+  Besitzer das Schreiben verbietet, und ließ einen Staging-Ordner liegen.
+* **Symlinks nach außen** (jede Python-venv enthält einen) wurden ohne Hinweis gepackt, und `unpack` lehnte
+  dann den ganzen Container mit einer englischen Meldung ab. Jetzt warnen `pack` und `append` (CLI, TUI, GUI,
+  `--json`: `outside_links`), und die Ablehnung nennt Link und Ausweg (`salvage`, `unpack --only`). Dass
+  `unpack` solche Container ablehnt, bleibt.
+* **`salvage`** setzte alle Ordnerzeiten auf „jetzt“.
+* **Symlinks unter Windows:** Ziele mit „/“ und Links auf Ordner, die erst nach dem Link entpackt werden, führten
+  nirgends hin; unter Windows gepackte Ziele enthielten „\\“ und galten woanders als Dateiname.
+* **`diff`** meldete nach dem Entpacken geänderte Links, wenn das Ziel nur anders geschrieben war (`./x`, `ordner/`).
+* **Vorhandene Ziele** meldet `unpack` jetzt vor dem Entpacken, nicht erst danach.
+* **`unpack --only`** mit vielen Hardlinks brauchte quadratisch lange (8000 Links: 2,5 s).
+
+### Behoben – Robustheit und Oberflächen
+
+* **`mount`** konnte nach einem vorübergehenden Lesefehler (Netzlaufwerk) an der falschen Stelle weiterlesen.
+* **Neue Phrase oder Anteile** (TUI, GUI) blieben unsichtbar, wenn sich danach die Schlüsselliste nicht neu laden
+  ließ – sie waren aber schon im Container.
+* **Täuschende Namen:** Zeichen, die die Leserichtung umkehren (U+202E u. a.), erscheinen ausgeschrieben. Die GUI
+  schreibt jetzt auch Steuerzeichen aus und deutet Pfade in Tooltips nicht mehr als HTML.
+* **Kodierung:** Liegt eine Passwort-, Muster-, Schlüssel- oder Wortlistendatei nicht in UTF-8 vor, nennt die Meldung
+  die Datei; ebenso bei „!muster“ in `.tres0rignore`.
+* **`tres0r tui`/`gui`** mit unbekanntem `~benutzer` endete im Traceback, mit fehlendem Ordner zeigten sie einen leeren
+  Baum. Pfade in Ordnern ohne Suchrecht beendeten die TUI beim Anhängen.
+* **GUI, Drag & Drop:** Das Programm, aus dem gezogen wurde, wartet nicht mehr, bis der Pack-Dialog geschlossen ist.
+* **Präparierte Dateien** mit riesigen Zahlen im Inhaltsverzeichnis oder tief verschachtelten Journalen und
+  `--kdf-time nan` führten zu Tracebacks bzw. unverständlichen Meldungen.
+
 ## 1.3.4 – Teilesätze: Stromausfall beim Ersetzen, `--force`
 
 Format und Python-API sind unverändert. Betrifft nur aufgeteilte Container (`--split`) und behebt

@@ -371,6 +371,12 @@ Hat ein Absturz genau zwischen neuer Tabelle und diesem Schritt eine ältere gü
 gelassen, entwerten `repair` bzw. das nächste Anhängen sie nachträglich.
 Eine vollständige ältere Kopie lässt sich naturgemäß nicht als „veraltet“ erkennen.
 
+Gleichzeitig ändern: Arbeitet schon ein anderer tres0r-Vorgang an dem Container (`append`,
+`passwd`, `keys …`, `repair`, `upgrade`, `pack --force`), bricht der zweite sofort mit einer Meldung ab
+(Exit-Code 1), statt zu warten. Lesen geht weiter. Während der Änderung liegt dafür eine leere Datei
+`.NAME.tres0r-lock` neben dem Container; bleibt sie nach einem Absturz liegen, sperrt sie nichts.
+Netzlaufwerke ohne Dateisperren und Versionen bis 1.3.4 kennen diesen Schutz nicht.
+
 Was Signaturen bei Segmenten **nicht** leisten: Signiert ist jedes Segment für sich.
 Wer den Datenschlüssel kennt – jeder, der den Container öffnen kann –, kann die
 Segmenttabelle neu schreiben und so Segmente weglassen oder umsortieren (und damit
@@ -518,6 +524,11 @@ Kopie der verlinkten Datei und sagt am Ende, wie viele es waren. Symlinks auf Or
 oder auf Ziele außerhalb des Containers lassen sich so nicht ersetzen – sie werden
 aufgezählt und fehlen im Ziel. CLI, TUI und GUI zeigen diese Hinweise.
 
+**Symlinks, die aus dem Container hinausführen** (absolute wie `/usr/bin/python3` in einer
+Python-venv oder `../../x`), lehnt `unpack` aus Sicherheitsgründen ab – und damit den ganzen
+Container. `pack` und `append` nennen sie deshalb; am besten mit `--exclude` weglassen. Aus einem
+vorhandenen Container holen `tres0r salvage` (alles außer diesen Links) und `unpack --only` den Rest.
+
 ## Stufen
 
 Die Stufen ändern **nicht** den Cipher, sondern nur die Kosten der
@@ -661,8 +672,9 @@ Details: Docstrings in `tres0r/header2.py`, `tres0r/payload.py` und `tres0r/stre
 * Container und temporäre Dateien entstehen mit Rechten `0600`, geschrieben wird
   atomar über `os.replace`. Beim Ändern (`passwd`, `keys …`) bleiben die Rechte des
   vorhandenen Containers; über einen Symlink wird die Datei dahinter geändert.
-* Steuerzeichen in Dateinamen erscheinen in CLI und TUI ausgeschrieben (`\x1b`) – ein
-  fremder Container kann das Terminal nicht fernsteuern.
+* Steuerzeichen in Dateinamen erscheinen in CLI, TUI und GUI ausgeschrieben (`\x1b`) – ein
+  fremder Container kann das Terminal nicht fernsteuern. Ebenso Zeichen, die die Leserichtung
+  umkehren (`\u202e`): `rechnung\u202egpj.exe` sähe sonst aus wie `rechnungexe.jpg`.
 * **Größen-Padding (Padmé):** Ohne Padding verrät die Containergröße die exakte
   Datenmenge. tres0r füllt nach dem tar-Ende mit Nullbytes auf eine von wenigen
   möglichen Größen auf (im Mittel ca. 1 %, maximal ca. 6 % Overhead; zwischen 1 und
