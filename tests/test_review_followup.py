@@ -429,8 +429,10 @@ def test_pack_checks_part_size_and_leftovers_before_the_password(tmp_path, capsy
 
 
 def test_skipped_note_is_short_and_harmless():
-    assert frontend.skipped_note([]) == ""
-    note = frontend.skipped_note([f"P/{i}\x1b[31m\n" for i in range(9)])
+    def result(skipped):
+        return c.AppendResult("c", 1, 0, 0, 0, skipped=skipped)
+    assert frontend.pack_notes(result([])) == ""
+    note = frontend.pack_notes(result([f"P/{i}\x1b[31m\n" for i in range(9)]))
     assert "9 ausgelassen" in note and "und 4 weitere" in note
     assert "\x1b" not in note and len(note.strip("\n").splitlines()) == 7
 

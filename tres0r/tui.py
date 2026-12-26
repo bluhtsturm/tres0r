@@ -677,12 +677,23 @@ class KeysScreen(Page):
     def on_mount(self) -> None:
         table = self.query_one("#slots", DataTable)
         table.add_columns("Nr.", "Art", "Beschreibung")
-        self.refresh_slots()
+        if not self.refresh_slots():
+            self.call_after_refresh(self._leave)
 
-    def refresh_slots(self) -> None:
+    def _leave(self) -> None:  # nicht dismiss selbst: Textual wartete auf dessen Rückgabe, und das ist verboten
+        self.dismiss()
+
+    def refresh_slots(self) -> bool:
+        """False: Der Container ist nicht (mehr) lesbar. Nie eine Ausnahme – direkt danach zeigt _run
+        womöglich eine neue Phrase, und die gibt es nur dieses eine Mal."""
+        try:
+            info = container.inspect(self.path)
+        except (OSError, Tres0rError) as e:
+            self.app.notify(escape(f"Schlüsselliste nicht lesbar: {_describe_error(e)}"), severity="error")
+            return False
         table = self.query_one("#slots", DataTable)
         table.clear()
-        self.info = container.inspect(self.path)
+        self.info = info
         for slot in self.info.slots:
             table.add_row(str(slot.index), escape(slot.type), escape(slot.description), key=str(slot.index))
         self.sub_title = f"{printable(self.path.name)} – {len(self.info.slots)} Schlüssel"  # Titel sind reiner Text (Content)
@@ -695,6 +706,7 @@ class KeysScreen(Page):
             grid.add_row(key1, text1, key2, text2)
         self.query_one("#hint", Static).update(
             Group(grid, Text("Änderungen schreiben nur den Header neu.", style="dim")))
+        return True
 
     def _run(self, title: str, success: str, task, summary, after=None) -> None:
         def closed(result) -> None:
@@ -1132,7 +1144,7 @@ class PackScreen(Page):
         def pack() -> None:
             self.app.push_screen(ProgressScreen(
                 "Packen", task, lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge"
-                                          + frontend.skipped_note(r.skipped), "Erfolgreich gepackt"), closed)
+                                          + frontend.pack_notes(r), "Erfolgreich gepackt"), closed)
 
         def rejected(why: str) -> None:  # „Trotzdem verwenden? – Nein“: zurück, die Eingaben bleiben
             self.query_one("#strength", Label).update(f"[yellow]{escape(why)}[/]")
@@ -1302,13 +1314,13 @@ class MainScreen(Page):
         def chosen(source: Path | None) -> None:
             if source is None:
                 return
-            if not source.exists():
+            if not os.path.lexists(source):  # nicht Path.exists(): wirft ohne Suchrecht im Ordner
                 self.notify(escape(f"{source} gibt es nicht."), severity="error")
                 return
             self._with_credentials(lambda credentials: self.app.push_screen(ProgressScreen(
                 "Anhängen", lambda monitor: container.append(path, [source], credentials, progress=monitor),
                 lambda r: f"Segment {r.segment} angehängt: {r.entries} Einträge, +{_size(r.added)}"
-                          + frontend.skipped_note(r.skipped),
+                          + frontend.pack_notes(r),
                 "Erfolgreich angehängt"),
                 lambda _r: (self.select(path), self.refresh_files())))
         self.app.push_screen(PathScreen("Welche Datei oder welchen Ordner anhängen?", Path.cwd()), chosen)
@@ -1437,7 +1449,7 @@ class Tres0rApp(App):
 
 
 def run(start: str | os.PathLike[str] | None = None) -> None:
-    Tres0rApp(Path(start) if start else None).run()
+    Tres0rApp(frontend.start_folder(start)).run()
 
 
 __all__ = ["Tres0rApp", "MainScreen", "run"]

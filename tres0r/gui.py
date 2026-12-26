@@ -11,13 +11,14 @@ Alle Dialoge laufen über ``MainWindow.run_dialog`` und alle Meldungen über
 from __future__ import annotations
 
 import fnmatch
+import html
 import os
 import sys
 import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QDir, QLibraryInfo, QLocale, QMimeData, QObject, Qt, QTranslator, Signal, Slot
+from PySide6.QtCore import QDir, QLibraryInfo, QLocale, QMimeData, QObject, Qt, QTimer, QTranslator, Signal, Slot
 from PySide6.QtGui import QAction, QFontDatabase, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFileSystemModel, QFormLayout, QGridLayout, QHBoxLayout, QHeaderView,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 from . import container, frontend, hwtoken, keys, passgen
 from .errors import Cancelled, Tres0rError, WrongPassword
 from .kdf import LEVELS, calibrate
+from .portability import printable, printable_lines
 from .progress import UNIT_ENTRIES, CancelToken, Monitor, ProgressEvent
 
 LEVEL_CHOICES = [(f"{name} – {LEVELS[name].describe()}", name) for name in LEVELS] + [("auto – ca. 2 s", "auto")]
@@ -171,7 +173,7 @@ class ProgressDialog(QDialog):
                 seconds = int(event.eta + 0.5)
                 parts.append(f"noch {seconds // 60}:{seconds % 60:02d}")
         self.phase.setText(" · ".join(parts))
-        self.item.setText(event.item or "")
+        self.item.setText(printable(event.item or ""))
 
     @Slot(object)
     def _done(self, result: object) -> None:
@@ -185,7 +187,7 @@ class ProgressDialog(QDialog):
         self.item.hide()
         self.headline.setText(f"✓ {self.success}")
         self.headline.show()
-        self.outcome.setText(self.summary(result) if self.summary is not None else "")
+        self.outcome.setText(printable_lines(self.summary(result)) if self.summary is not None else "")
         self.outcome.setVisible(bool(self.outcome.text()))
         self.cancel_button.setText("Schließen")
         self.cancel_button.setEnabled(True)
@@ -462,8 +464,8 @@ class PackDialog(QDialog):
             self.passwords.strength.setText(str(e) if text else "Bitte eine Zieldatei angeben.")
             return
         parent = output.parent if str(output.parent) else Path(".")
-        problem = (f"{text} ist ein Ordner – bitte einen Dateinamen angeben." if output.is_dir()
-                   else f"Zielordner {parent} existiert nicht." if not parent.is_dir()
+        problem = (f"{text} ist ein Ordner – bitte einen Dateinamen angeben." if os.path.isdir(output)
+                   else f"Zielordner {parent} existiert nicht." if not os.path.isdir(parent)
                    else f"{text} existiert bereits." if container.volumes.exists(output) else None)
         if problem:
             self.passwords.strength.setText(problem)
@@ -621,9 +623,11 @@ class BrowseWindow(QWidget):
                 if key in self.items:
                     continue
                 parent = self.items.get("/".join(parts[:depth - 1]))
-                item = QTreeWidgetItem([parts[depth - 1]])  # reiner Text
+                item = QTreeWidgetItem([printable(parts[depth - 1])])  # reiner Text
                 item.setData(0, Qt.UserRole, key)
-                item.setToolTip(0, key)  # lange Namen werden in der Spalte gekürzt
+                # lange Namen werden in der Spalte gekürzt. Ein Tooltip kann nur HTML oder „rät mal“ –
+                # ein Pfad wie "<b>x</b>" gälte dann als HTML
+                item.setToolTip(0, f"<qt>{html.escape(printable(key))}</qt>")
                 item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
                 (parent.addChild(item) if parent else self.tree.addTopLevelItem(item))
                 self.items[key] = item
@@ -721,7 +725,10 @@ class KeysDialog(QDialog):
 
     def _run(self, title: str, job, success: str, summary: Callable[[object], str] | None = None) -> object:
         result = self.main.run_task(title, job, success, summary)
-        self.refresh()
+        try:
+            self.refresh()
+        except (OSError, Tres0rError) as e:  # das Ergebnis (Phrase, Anteile) muss trotzdem auf den Bildschirm
+            self.main.show_info(f"Schlüsselliste nicht lesbar: {describe_error(e)}")
         return result
 
     def _new_password(self, title: str, second_factor: bool = True) -> dict | None:
@@ -833,7 +840,7 @@ class DiffDialog(QDialog):
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         for row, change in enumerate(result.changes):
             for column, text in enumerate((change.status, change.name, change.detail)):
-                self.table.setItem(row, column, QTableWidgetItem(text))
+                self.table.setItem(row, column, QTableWidgetItem(printable(text)))
         layout.addWidget(self.table)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.reject)
@@ -1000,15 +1007,15 @@ class MainWindow(QMainWindow):
         return dialog.exec() == QDialog.Accepted
 
     def show_error(self, text: str) -> None:
-        box = QMessageBox(QMessageBox.Critical, "tres0r", text, parent=self)
+        box = QMessageBox(QMessageBox.Critical, "tres0r", printable_lines(text), parent=self)
         box.setTextFormat(Qt.PlainText)
         box.exec()
 
     def show_info(self, text: str) -> None:
-        self.statusBar().showMessage(text, 10000)
+        self.statusBar().showMessage(printable(text), 10000)
 
     def confirm(self, text: str) -> bool:
-        box = QMessageBox(QMessageBox.Warning, "tres0r", text, QMessageBox.Yes | QMessageBox.No, self)
+        box = QMessageBox(QMessageBox.Warning, "tres0r", printable_lines(text), QMessageBox.Yes | QMessageBox.No, self)
         box.setTextFormat(Qt.PlainText)
         box.setDefaultButton(QMessageBox.No)
         return box.exec() == QMessageBox.Yes
@@ -1110,7 +1117,7 @@ class MainWindow(QMainWindow):
                 self.info = container.inspect(path)
             except (Tres0rError, OSError):
                 self.info = None
-        self.title.setText(path.name)
+        self.title.setText(printable(path.name))
         if self.info is None:
             kind, bytes_ = frontend.describe_path(path)
             size = "" if bytes_ is None else f"\nGröße: {_size(bytes_)}"
@@ -1158,12 +1165,13 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event) -> None:
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
-        self.dropped(paths)
+        # erst zurückkehren: Bis dahin wartet das Programm, aus dem gezogen wurde – ein Dialog hielte es an
+        QTimer.singleShot(0, lambda: self.dropped(paths))
 
     def dropped(self, paths: list[Path]) -> None:
         if not paths:
             return
-        if len(paths) == 1 and paths[0].is_file():
+        if len(paths) == 1 and os.path.isfile(paths[0]):
             self.select(paths[0])
             if self._has_files():
                 self.open()
@@ -1210,7 +1218,7 @@ class MainWindow(QMainWindow):
             return container.create(sources, output, password, params, compress=compress, progress=monitor, **extra)
         result = self.run_task("Packen", job, "Erfolgreich gepackt",
                                lambda r: f"{r.path} – {_size(r.size)}, {r.entries} Einträge"
-                                         + frontend.skipped_note(r.skipped))
+                                         + frontend.pack_notes(r))
         if result is not None:
             self.show_info(f"✓ Erfolgreich gepackt: {result.path} – {_size(result.size)}, "
                            f"{result.entries} Einträge" + _skipped_count(result))
@@ -1257,7 +1265,7 @@ class MainWindow(QMainWindow):
         result = self.run_task("Anhängen", lambda m: container.append(path, sources, credentials, progress=m),
                                "Erfolgreich angehängt",
                                lambda r: f"Segment {r.segment}: {r.entries} Einträge, +{_size(r.added)}"
-                                         + frontend.skipped_note(r.skipped))
+                                         + frontend.pack_notes(r))
         if result is not None:
             self.show_info(f"✓ Erfolgreich angehängt: Segment {result.segment}, {result.entries} Einträge, "
                            f"+{_size(result.added)}" + _skipped_count(result))
@@ -1303,10 +1311,11 @@ def install_translations(app: QApplication) -> bool:
 
 
 def run(start: str | os.PathLike[str] | None = None) -> int:
+    folder = frontend.start_folder(start)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("tres0r")
     install_translations(app)
-    window = MainWindow(Path(start) if start else None)
+    window = MainWindow(folder)
     window.show()
     return app.exec()
 

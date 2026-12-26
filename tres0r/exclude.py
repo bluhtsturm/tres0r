@@ -24,6 +24,9 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Iterable
 
+from .errors import Tres0rError
+from .portability import read_text
+
 IGNORE_FILE = ".tres0rignore"
 
 # Typischer Datenmüll von Betriebssystemen und Office-Programmen.
@@ -112,7 +115,10 @@ class ExcludeRules:
     @classmethod
     def from_file(cls, path: str | Path) -> ExcludeRules:
         # utf-8-sig: Windows-Editoren stellen ein BOM voran – das erste Muster griff dann still nicht
-        return cls(Path(path).read_text(encoding="utf-8-sig").splitlines())
+        try:
+            return cls(read_text(path).splitlines())
+        except ValueError as e:  # aus den Mustern: ohne Dateinamen suchte man sie bei --exclude
+            raise Tres0rError(f"{path}: {e}") from None
 
     @classmethod
     def junk(cls) -> ExcludeRules:

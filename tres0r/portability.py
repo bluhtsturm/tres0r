@@ -15,9 +15,12 @@ die zweite Datei überschreibt die erste.
 """
 from __future__ import annotations
 
+import os
 import unicodedata
 from dataclasses import dataclass
 from typing import Iterable
+
+from .errors import Tres0rError
 
 WINDOWS_RESERVED = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
@@ -41,8 +44,29 @@ def _escaped_bytes(name: str) -> bool:
     return any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name)
 
 
+def read_text(path: str | os.PathLike[str], encoding: str = "utf-8-sig") -> str:
+    """Textdatei des Benutzers (Muster, Schlüssel, Passwort) lesen. Python meldet bei anderer
+    Kodierung nur "can't decode byte 0xe4 in position 1" – ohne zu sagen, in welcher Datei."""
+    try:
+        with open(path, encoding=encoding) as f:
+            return f.read()
+    except UnicodeDecodeError:
+        raise Tres0rError(f"{path} ist keine Textdatei in UTF-8 – bitte in dieser Kodierung speichern.") from None
+
+
+# Kehren die Leserichtung um: "rechnung\u202egpj.exe" sieht aus wie "rechnungexe.jpg". Dazu die
+# Zeilentrenner, die manche Terminals und Qt umbrechen.
+_DECEPTIVE = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029")
+
+
+def _visible(ch: str) -> str:
+    if unicodedata.category(ch) == "Cc":
+        return f"\\x{ord(ch):02x}"
+    return f"\\u{ord(ch):04x}" if ch in _DECEPTIVE else ch
+
+
 def printable(text: str) -> str:
-    """Namen für die Anzeige im Terminal: Steuerzeichen als ``\\x1b`` ausgeschrieben.
+    """Namen für die Anzeige: Steuerzeichen als ``\\x1b`` bzw. ``\\u202e`` ausgeschrieben.
 
     Dateinamen dürfen unter Linux Escape-Sequenzen und Zeilenumbrüche enthalten. Aus einem
     fremden Container ungefiltert ausgegeben, löschten sie den Bildschirm, änderten den
@@ -50,7 +74,7 @@ def printable(text: str) -> str:
     """
     if text.isprintable():
         return text
-    return "".join(f"\\x{ord(ch):02x}" if unicodedata.category(ch) == "Cc" else ch for ch in text)
+    return "".join(map(_visible, text))
 
 
 def printable_lines(text: str) -> str:

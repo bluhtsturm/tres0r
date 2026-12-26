@@ -28,25 +28,26 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import shutil
 import stat
 import sys
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator, Sequence
+from typing import BinaryIO, Callable, Iterable, Iterator, NoReturn, Sequence
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 
 from . import header as v1
 from . import header2 as v2
-from . import payload, portability, rng, segments, sign, volumes, workers
+from . import locking, payload, portability, rng, segments, sign, volumes, workers
 from .errors import (
     FormatError,
     InsufficientSpace,
@@ -90,6 +91,7 @@ class Plan:
     skipped: list[str] = field(default_factory=list)  # FIFOs, Sockets, Geräte
     excluded: int = 0  # durch Muster ausgeschlossene Einträge (Ordner zählen einmal)
     issues: list[portability.Issue] = field(default_factory=list)
+    outside_links: list[str] = field(default_factory=list)  # "Name -> Ziel": 'unpack' lehnt sie ab
 
     @property
     def files(self) -> int:
@@ -115,6 +117,7 @@ class CreateResult:
     issues: list[portability.Issue] = field(default_factory=list)
     slots: list[str] = field(default_factory=list)
     shares: list = field(default_factory=list)  # shamir.Share – nur jetzt verfügbar, nicht speichern!
+    outside_links: list[str] = field(default_factory=list)  # wie Plan.outside_links
 
 
 @dataclass
@@ -201,7 +204,7 @@ _SLOT_KIND = {v2.SLOT_PASSWORD: "passwort", v2.SLOT_SECRET: "wiederherstellung",
 # ---------------------------------------------------------------------------
 def format_size(n: int) -> str:
     """Bytezahl menschenlesbar (``1536`` -> ``"1.5 KiB"``)."""
-    size = float(n)
+    size = float(min(n, 1 << 100))  # ein präparierter Kopf darf 400-stellige Größen nennen (float: OverflowError)
     for unit in ("B", "KiB", "MiB", "GiB"):
         if size < 1024:
             return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
@@ -211,7 +214,7 @@ def format_size(n: int) -> str:
 
 def _existing_ancestor(path: Path) -> Path:
     path = Path(os.path.abspath(path))
-    while not path.exists() and path.parent != path:
+    while not os.path.exists(path) and path.parent != path:  # nicht Path.exists(): wirft ohne Suchrecht
         path = path.parent
     return path
 
@@ -406,6 +409,8 @@ def scan(
                 counter.item(arc)
             if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
                 plan.entries.append((path, arc, st))
+                if stat.S_ISLNK(mode) and _outside_link(arc, target := os.readlink(path)):
+                    plan.outside_links.append(f"{arc} -> {target}")
             elif is_dir:
                 plan.entries.append((path, arc, st))
                 children = []
@@ -556,6 +561,19 @@ def _require_xattr_support() -> None:
         raise Tres0rError("Erweiterte Attribute/ACLs werden nur unter Linux unterstützt.")
 
 
+def _slashes(link: str) -> str:
+    """Symlink-Ziel wie im Container, mit "/": Windows liefert "ordner\\datei", und das ist woanders
+    ein Dateiname. Unter Linux und macOS bleibt "\\", was es ist."""
+    return link.replace("\\", "/") if os.name == "nt" else link
+
+
+def _outside_link(arcname: str, link: str) -> bool:
+    """Führt ein Symlink aus dem Container hinaus? 'unpack' lehnt ihn dann ab (FORMAT.md, 7.1)."""
+    link = _slashes(link)
+    return (link.startswith("/") or os.path.isabs(link)
+            or posixpath.normpath(posixpath.join(posixpath.dirname(arcname), link)).split("/")[0] == "..")
+
+
 def _index_kind(ti: tarfile.TarInfo) -> str:
     if ti.isreg():
         return "f"
@@ -587,6 +605,8 @@ def _write_tar_payload(out: BinaryIO, key: bytes, header, entries, *, compress: 
             if on_bytes is not None:
                 on_bytes.item(arcname)
             ti = _anonymize(tar.gettarinfo(os.fspath(path), arcname=arcname))
+            if ti.issym():
+                ti.linkname = _slashes(ti.linkname)
             if not times:
                 ti.mtime = 0
             if xattrs or acls:
@@ -677,7 +697,8 @@ def create(
     output = Path(output)
     _check_target(output, overwrite, split=split)
     if overwrite:
-        volumes.finish_swap(output)  # vor dem Durchsuchen: Die Dateien liegen womöglich in einem Quellordner
+        with locking.exclusive(output):
+            volumes.finish_swap(output)  # vor dem Durchsuchen: Die Dateien liegen womöglich in einem Quellordner
     if isinstance(sources, Plan):
         plan = sources
         _refuse_output_as_source([path for path, arc, _ in plan.entries if "/" not in arc], output)
@@ -702,7 +723,8 @@ def create(
     excluder, is_part = _Excluder([output]), volumes.part_filter(output)
     entries = [e for e in plan.entries if not excluder(e[0], e[2]) and not is_part(e[0])]
     at_least = _certain_size(entries) if split and overwrite and not compress else 0
-    with _atomic_output(output, overwrite=overwrite, split=split, at_least=at_least) as f:
+    with locking.exclusive(output) if overwrite else nullcontext(), \
+            _atomic_output(output, overwrite=overwrite, split=split, at_least=at_least) as f:
         dek = rng.random_bytes(32)
         kdf_phase = _tracker(progress, "schlüssel")
         slots, shares = _make_slots(dek, password, params, recipients, recovery, keyfile,
@@ -728,6 +750,7 @@ def create(
         issues=list(plan.issues),
         slots=[s.describe() for s in header.slots],
         shares=shares,
+        outside_links=list(plan.outside_links),
     )
 
 
@@ -863,6 +886,17 @@ class _SegmentView:
 INTERRUPTED = "Ein Anhängen an diesen Container wurde unterbrochen – 'tres0r repair' stellt einen gültigen Stand her."
 
 
+CHANGED = "wurde während des Vorgangs von etwas anderem geändert – nichts gespeichert, bitte noch einmal versuchen."
+
+
+def _refuse_interrupted(path: Path) -> NoReturn:
+    """Ein Journal liegt daneben: Entweder brach ein Anhängen ab, oder es läuft noch – dann ist
+    'repair' der falsche Rat."""
+    if locking.busy(path):
+        raise Tres0rError(f"{path} {locking.BUSY}")
+    raise FormatError(INTERRUPTED)
+
+
 def _interrupted(path: Path, header: AnyHeader, f, total: int) -> bool:
     """Liegt ein Journal vor und ist der Container nicht im fertigen Zustand?"""
     if segments.read_journal(volumes.base_of(path) or path, header) is None:
@@ -926,7 +960,7 @@ def _open_segments(path: Path, credentials: Unlock, progress: Progress = None,
     with f:
         header = read_header(f)
         if _interrupted(path, header, f, total) and not tolerant:
-            raise FormatError(INTERRUPTED)
+            _refuse_interrupted(path)
         dek, slot = _unlock_tracked(header, credentials, progress)
         if header.version == 2 and header.segmented:
             try:
@@ -993,7 +1027,7 @@ def inspect(container: str | os.PathLike[str]) -> ContainerInfo:
         header = read_header(f)
     base = volumes.base_of(path)
     parts = len(volumes.parts_of(base)) if base is not None else 1
-    interrupted = segments.read_journal(base or path, header) is not None
+    interrupted = segments.read_journal(base or path, header) is not None and not locking.busy(path)
     if header.version == 1:
         level = level_of(header.kdf)
         return ContainerInfo(path=path, kdf=header.kdf, level=level, size=size,
@@ -1180,14 +1214,16 @@ def _matches(name: str, patterns: Sequence[str]) -> bool:
 
 def _select(index: list[payload.IndexEntry], patterns: Sequence[str]) -> list[int]:
     """Positionen der gewählten Einträge samt der Hardlink-Ziele, die sie brauchen."""
-    chosen = {i for i, e in enumerate(index) if _matches(e.name, patterns)}
-    # Hardlinks brauchen ihr Ziel (den letzten gleichnamigen Eintrag davor)
-    for i in sorted(chosen):
-        if index[i].kind == "h":
-            target = next((j for j in range(i - 1, -1, -1) if index[j].name == index[i].link), None)
-            if target is None:
-                raise FormatError(f"Ziel des Hardlinks '{index[i].name}' fehlt.")
-            chosen.add(target)
+    chosen: set[int] = set()
+    last: dict[str, int] = {}  # Hardlinks brauchen ihr Ziel: den letzten Eintrag dieses Namens davor
+    for i, entry in enumerate(index):
+        if _matches(entry.name, patterns):
+            chosen.add(i)
+            if entry.kind == "h":
+                if entry.link not in last:
+                    raise FormatError(f"Ziel des Hardlinks '{entry.name}' fehlt.")
+                chosen.add(last[entry.link])
+        last[entry.name] = i
     return sorted(chosen)
 
 
@@ -1339,17 +1375,16 @@ def _rmtree_iterative(root: str, ignore_errors: bool) -> None:
                 attempt(os.unlink, entry.path)
 
 
-def _merge_tree(src: Path, dst: Path, *, xattrs: bool = False, acls: bool = False) -> list[str]:
+def _merge_tree(src: Path, dst: Path) -> None:
     """src in dst einsortieren; bei gleichem Namen gewinnt src (das neuere Segment).
 
-    Ordner, die es schon gibt, behalten ihren Inhalt und bekommen Zeiten und Attribute der
-    neueren Fassung – wie Dateien ganz: Was dort fehlt, gilt als entfernt. Gibt Hinweise zurück.
+    Ordner, die es schon gibt, behalten ihren Inhalt und bekommen die Zeiten der neueren Fassung.
+    Attribute setzt erst _extract_segments, wenn alles an seinem Platz ist.
 
     Iterativ wie scan(): Rekursiv endete ein Baum mit ~1000 Ebenen, der in zwei
     Segmenten vorkam, in einem RecursionError."""
     pending = [(Path(src), Path(dst))]
-    merged: list[tuple[Path, Path, os.stat_result]] = []
-    warnings: list[str] = []
+    merged: list[tuple[Path, os.stat_result]] = []
     while pending:
         source, destination = pending.pop()
         with os.scandir(source) as it:
@@ -1358,7 +1393,7 @@ def _merge_tree(src: Path, dst: Path, *, xattrs: bool = False, acls: bool = Fals
             target = destination / item.name
             if item.is_dir(follow_symlinks=False) and target.is_dir() and not target.is_symlink():
                 pending.append((Path(item.path), target))
-                merged.append((Path(item.path), target, os.stat(item.path)))
+                merged.append((target, os.stat(item.path)))
                 continue
             if os.path.lexists(target):
                 if target.is_dir() and not target.is_symlink():
@@ -1366,27 +1401,8 @@ def _merge_tree(src: Path, dst: Path, *, xattrs: bool = False, acls: bool = Fals
                 else:
                     target.unlink()
             os.replace(item.path, target)
-    # Erst jetzt: Das Verschieben setzte die Zeit der Ordner auf "jetzt". Innere Ordner zuerst –
-    # eine ACL kann den Zugriff durch einen äußeren hindurch verbieten.
-    for source, target, st in reversed(merged):
-        if xattrs or acls:
-            warnings += _copy_xattrs(source, target, str(target.relative_to(dst)), xattrs, acls)
+    for target, st in reversed(merged):  # erst jetzt: Das Verschieben setzte die Zeit der Ordner auf "jetzt"
         os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-    return warnings
-
-
-def _copy_xattrs(source: Path, target: Path, name: str, xattrs: bool, acls: bool) -> list[str]:
-    """Attribute eines Ordners durch die eines anderen ersetzen (nur die verlangten Arten)."""
-    try:
-        new, old = ({key for key in os.listxattr(path) if _wanted_xattr(key, xattrs, acls)}
-                    for path in (source, target))
-        for key in old - new:
-            os.removexattr(target, key)
-        for key in new:
-            os.setxattr(target, key, os.getxattr(source, key))
-    except OSError as e:
-        return [] if e.errno in _NO_XATTR else [f"{name}: Attribute nicht gesetzt ({e.strerror or e})"]
-    return []
 
 
 def _drop_outdated(guard: _NameGuard, index: list[payload.IndexEntry], only: Sequence[str],
@@ -1442,22 +1458,64 @@ def _space_for(indexes: list[list[payload.IndexEntry] | None], ops: list[_Opened
     return peak
 
 
+def _refuse_existing(dest: Path, names: Iterable[str]) -> None:
+    if conflicts := [n for n in sorted(names) if os.path.lexists(dest / n)]:
+        raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
+
+
+def _top_names(entries: Iterable[payload.IndexEntry]) -> set[str]:
+    """Was laut Inhaltsverzeichnis direkt im Zielordner landet – so fällt ein Konflikt vor dem
+    Entpacken auf, nicht erst nach einer Stunde. Ohne Namen, die Windows ohnehin nicht zulässt."""
+    names = {e.name.lstrip("/").partition("/")[0] for e in entries}
+    return {n for n in names if n not in ("", ".", "..") and not (os.name == "nt" and portability.component_problem(n))}
+
+
+def _move(source: Path, target: Path) -> None:
+    """os.replace – auch für einen Ordner, in dem der Besitzer laut seiner ACL nicht schreiben darf:
+    Beim Verschieben ändert sich sein "..", und das verlangt Schreibrecht (Linux, außer als root)."""
+    try:
+        os.replace(source, target)
+        return
+    except PermissionError:
+        mode = os.lstat(source).st_mode
+        if os.name != "posix" or not stat.S_ISDIR(mode) or mode & stat.S_IWUSR:
+            raise
+    os.chmod(source, stat.S_IMODE(mode) | stat.S_IWUSR)
+    try:
+        os.replace(source, target)
+    except BaseException:
+        os.chmod(source, stat.S_IMODE(mode))
+        raise
+    os.chmod(target, stat.S_IMODE(mode))
+
+
+def _make_writable(root: Path) -> None:
+    """Vor dem Aufräumen: Mit wiederhergestellten ACLs ließe sich der Staging-Ordner sonst nicht löschen."""
+    stack = [os.fspath(root)]
+    while stack:
+        folder = stack.pop()
+        try:
+            os.chmod(folder, 0o700)
+            with os.scandir(folder) as it:
+                stack += [item.path for item in it if item.is_dir(follow_symlinks=False)]
+        except OSError:
+            pass
+
+
 def _deliver(staging: Path, dest: Path, progress: Progress) -> list[str]:
     """Fertig Entpacktes an seinen Platz bringen – ganz oder gar nicht. Gibt die Namen zurück."""
     names = sorted(os.listdir(staging))
-    conflicts = [n for n in names if os.path.lexists(dest / n)]
-    if conflicts:
-        raise Tres0rError("Im Zielordner existiert bereits: " + ", ".join(conflicts))
+    _refuse_existing(dest, names)
     _check_cancelled(progress)  # letzte Gelegenheit
     try:
         for name in names:
-            os.replace(staging / name, dest / name)
+            _move(staging / name, dest / name)
     except BaseException as e:
         stuck = []
         for name in names:
             if not os.path.lexists(staging / name):  # war schon verschoben: zurückholen
                 try:
-                    os.replace(dest / name, staging / name)
+                    _move(dest / name, staging / name)
                 except OSError:
                     stuck.append(str(dest / name))
         if stuck:
@@ -1472,21 +1530,30 @@ def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, ren
     indexes = [op.read_index() for op in ops]
     if check_space:
         check_free_space(dest, _space_for(indexes, ops, only), "das Entpacken")
+    if not only:  # mit only kann ein neueres Segment den gewählten Eintrag noch verdrängen
+        _refuse_existing(dest, _top_names(e for index in indexes for e in index or []))
     dest.mkdir(parents=True, exist_ok=True)
     merged = Path(tempfile.mkdtemp(prefix=".tres0r-", dir=dest))
     result = ExtractResult(names=[], entries=0, renamed=[], signed=True)
     seen = set()
+    attributes: dict[str, dict[str, bytes]] = {}  # je Eintrag die der neuesten Fassung
+
+    def settle(guard: _NameGuard, number: int) -> list[str]:
+        if only and indexes[number]:
+            newer = [e for later in indexes[number + 1:] for e in later or []]
+            _drop_outdated(guard, indexes[number], only, newer)
+        _drop_shadowed(attributes, {name for name in guard.attributes if name not in guard.folders})
+        attributes.update(guard.attributes)
+        return []
+
     try:
         for number, op in enumerate(ops):
-            cleanup = None
-            if only and indexes[number]:
-                newer = [e for later in indexes[number + 1:] for e in later or []]
-                cleanup = partial(_drop_outdated, index=indexes[number], only=only, newer=newer)
             part = Path(tempfile.mkdtemp(prefix=".tres0r-segment-", dir=dest))
             try:
                 one = _extract_opened(op, part, progress=progress, rename=rename, check_space=False, only=only,
-                                      signers=signers, xattrs=xattrs, acls=acls, require_match=False, cleanup=cleanup)
-                result.warnings += _merge_tree(part, merged, xattrs=xattrs, acls=acls)
+                                      signers=signers, xattrs=xattrs, acls=acls, require_match=False,
+                                      settle=partial(settle, number=number))
+                _merge_tree(part, merged)
             finally:
                 _rmtree(part, ignore_errors=True)
             result.entries += one.entries
@@ -1497,8 +1564,12 @@ def _extract_segments(ops: list[_Opened], dest: Path, *, progress: Progress, ren
                 seen.add(one.signer)
         if only and result.entries == 0:
             raise Tres0rError("Kein Eintrag passt zu: " + ", ".join(only))
+        # Erst wenn alles beisammen ist: Mit ihren ACLs ließen sich Ordner nicht mehr zusammenführen
+        result.warnings += _apply_xattrs(merged, attributes)
         result.names = _deliver(merged, dest, progress)
     finally:
+        if acls:
+            _make_writable(merged)
         _rmtree(merged, ignore_errors=True)
     result.signer = ", ".join(sorted(seen)) or None
     return result
@@ -1534,23 +1605,30 @@ def extract_stream(
         op.close()
 
 
-def _apply_xattrs(staging: Path, collected: list[tuple[str, dict[str, bytes]]]) -> list[str]:
-    """Erweiterte Attribute im Staging-Ordner setzen; Fehlschläge werden gemeldet, nicht fatal."""
+def _apply_xattrs(staging: Path, collected: dict[str, dict[str, bytes]]) -> list[str]:
+    """Erweiterte Attribute im Staging-Ordner setzen; Fehlschläge werden gemeldet, nicht fatal.
+
+    ACLs zuletzt und innen zuerst: Sie können dem Besitzer das Schreiben und sogar den Weg durch
+    einen Ordner verbieten – was danach kommt, ließe sich nicht mehr setzen."""
+    steps = [(name, key, value) for name, attributes in collected.items() for key, value in attributes.items()]
+    steps.sort(key=lambda step: (step[1] in ACL_NAMES, -step[0].count("/")))
     warnings = []
-    for name, attributes in collected:
+    for name, key, value in steps:
         target = staging / name
-        for key, value in attributes.items():
-            try:
-                os.setxattr(target, key, value, follow_symlinks=False)
-            except OSError as e:
-                warnings.append(f"{name}: {key} nicht gesetzt ({e.strerror or e})")
+        if not os.path.lexists(target):
+            continue  # veraltet und schon wieder gelöscht (_drop_outdated)
+        try:
+            os.setxattr(target, key, value, follow_symlinks=False)
+        except OSError as e:
+            warnings.append(f"{name}: {key} nicht gesetzt ({e.strerror or e})")
     return warnings
 
 
 def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool, check_space: bool,
                     only: Sequence[str] | None, signers, xattrs: bool = False, acls: bool = False,
-                    require_match: bool = True, cleanup: Callable[[_NameGuard], None] | None = None) -> ExtractResult:
-    """Ein Segment entpacken. ``cleanup``: letzte Änderung am Entpackten, bevor es ins Ziel kommt."""
+                    require_match: bool = True, settle: Callable[[_NameGuard], list[str]] | None = None) -> ExtractResult:
+    """Ein Segment entpacken. ``settle``: letzte Schritte am Entpackten, bevor es ins Ziel kommt – ohne
+    Segmente die Attribute, sonst übernimmt sie _extract_segments. Gibt Hinweise zurück."""
     if xattrs or acls:
         _require_xattr_support()
     signer = None
@@ -1570,6 +1648,8 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
         else:
             needed = op.payload_size or 0
         check_free_space(dest, needed, "das Entpacken")
+    if index is not None:
+        _refuse_existing(dest, _top_names(index if wanted is None else (index[i] for i in wanted)))
 
     dest.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".tres0r-", dir=dest))
@@ -1608,16 +1688,23 @@ def _extract_opened(op: _Opened, dest: Path, *, progress: Progress, rename: bool
                 signer = op.check_signature(signers)  # vor dem Verschieben in den Zielordner
                 op.done()
         except tarfile.FilterError as e:
-            raise UnsafeArchive(f"Unsicherer Archivinhalt abgelehnt: {e}") from None
+            advice = "" if not (link := _refused_link(e)) or not link.issym() else (
+                " Alles andere lässt sich mit 'tres0r salvage' oder 'unpack --only' herausholen.")
+            raise UnsafeArchive(f"Unsicherer Archivinhalt abgelehnt: {_reason(e)}.{advice}") from None
         except tarfile.TarError as e:
             raise FormatError(f"Archiv im Container ist defekt: {e}") from None
         if only and guard.count == 0 and require_match:
             raise Tres0rError("Kein Eintrag passt zu: " + ", ".join(only))
-        warnings = guard.finish() + _apply_xattrs(staging, guard.xattrs)
-        if cleanup is not None:
-            cleanup(guard)
+        warnings = guard.finish()
+        if settle is not None:
+            warnings += settle(guard)
+        guard.restore_times()
+        if settle is None:
+            warnings += _apply_xattrs(staging, guard.attributes)
         names = _deliver(staging, dest, progress)
     finally:
+        if acls:
+            _make_writable(staging)
         _rmtree(staging, ignore_errors=True)
     return ExtractResult(names=names, entries=guard.count, renamed=guard.renamed, signed=op.signed, signer=signer,
                          warnings=warnings)
@@ -1719,7 +1806,8 @@ def atomic_output(path: str | os.PathLike[str], *, overwrite: bool = False,
     ihren Platz bringen; bei Fehlern bleibt alles wie vorher. Ersetzt ein Container einen
     früheren, anders aufgeteilten, verschwinden auch dessen Teile."""
     volumes.check_part_size(split)
-    with _atomic_output(Path(path), overwrite=overwrite, split=split) as out:
+    with locking.exclusive(path) if overwrite else nullcontext(), \
+            _atomic_output(Path(path), overwrite=overwrite, split=split) as out:
         yield out
 
 
@@ -1777,6 +1865,7 @@ def _atomic_output(path: Path, *, overwrite: bool, split: int | None = None,
             f.flush()
             os.fsync(f.fileno())
         prepare(tmp)
+        _check_target(path, overwrite, plain=plain)  # beim Packen vergehen Stunden: Liegt dort jetzt etwas?
         # Nur ein Container ersetzt einen Container (samt Teilen und Journal) – wer hier etwas
         # anderes schreibt, meint genau diese eine Datei.
         replaces = not plain and volumes._is_container_start(tmp)
@@ -1834,6 +1923,11 @@ def _real_file(path: Path) -> Path:
     return path
 
 
+def _unchanged(path: Path, before: os.stat_result) -> bool:
+    now = os.stat(path)
+    return (now.st_ino, now.st_size, now.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+
+
 def _rewrite_header(path: Path, header: AnyHeader, new_header: bytes, check_space: bool,
                     progress: Progress = None) -> None:
     """Neuen Header + unveränderte Nutzdaten in eine neue Datei, dann atomar ersetzen.
@@ -1852,17 +1946,24 @@ def _rewrite_header(path: Path, header: AnyHeader, new_header: bytes, check_spac
     if check_space:
         check_free_space(parent, total, "die geänderte Kopie")
     counter = _tracker(progress, "kopieren", total - header.header_len)
-    with _atomic_output(base or path, overwrite=True, split=volumes.part_size_of(path),
-                        like=os.stat(volumes.part_name(base, 1) if base else path),
+    first = volumes.part_name(base, 1) if base else path
+    before = os.stat(first)
+    with _atomic_output(base or path, overwrite=True, split=volumes.part_size_of(path), like=before,
                         replaces=volumes.parts_of(base) if base else ()) as dst:
         src, _ = volumes.open_read(path)
         with src:  # vor dem Ersetzen schließen (Windows!)
+            # Zweite Sicherung neben der Sperre (nicht jedes Dateisystem kennt eine): Hat der Container
+            # inzwischen einen anderen Kopf, beginnen die Nutzdaten woanders – die Kopie wäre unlesbar.
+            if read_header(src).to_bytes() != header.to_bytes():
+                raise Tres0rError(f"{path} {CHANGED}")
             dst.write(new_header)
             src.seek(header.header_len)
             while chunk := src.read(1 << 20):
                 dst.write(chunk)
                 if counter is not None:
                     counter(len(chunk))
+        if not _unchanged(first, before):
+            raise Tres0rError(f"{path} {CHANGED}")
     if counter is not None:
         counter.finish()
 
@@ -1877,6 +1978,7 @@ def _v2_for_keys(path: Path, credentials: Unlock) -> tuple[v2.HeaderV2, bytes, i
     return header, dek, used
 
 
+@locking.exclusively
 def change_password(
     container: str | os.PathLike[str],
     old_password: Unlock,
@@ -1924,6 +2026,7 @@ def change_password(
     _rewrite_header(path, header, header.with_slots(dek, slots).to_bytes(), check_space, progress)
 
 
+@locking.exclusively
 def add_keys(
     container: str | os.PathLike[str],
     credentials: Unlock,
@@ -1946,6 +2049,7 @@ def add_keys(
     return list(range(len(header.slots), len(slots)))
 
 
+@locking.exclusively
 def add_threshold(
     container: str | os.PathLike[str],
     credentials: Unlock,
@@ -1965,6 +2069,7 @@ def add_threshold(
     return len(slots) - 1, shares
 
 
+@locking.exclusively
 def remove_key(
     container: str | os.PathLike[str],
     credentials: Unlock,
@@ -2023,7 +2128,9 @@ class _NameGuard:
         self._failed_symlinks: list[tuple[str, str, str]] = []  # (Pfad im Staging, Ziel, Name im Container)
         self.missing: list[tuple[str, str]] = []  # nach finish(): nicht angelegte Symlinks (Name im Container, Ziel)
         self.want_xattrs, self.want_acls = xattrs, acls
-        self.xattrs: list[tuple[str, dict[str, bytes]]] = []  # (Pfad im Staging, Attribute)
+        self._file_links: list[tuple[str, str]] = []  # Windows: als Link auf eine Datei angelegt
+        self.attributes: dict[str, dict[str, bytes]] = {}  # Pfad im Staging -> Attribute (falls gewünscht), auch leere
+        self.folders: dict[str, float] = {}  # Pfad im Staging -> Änderungszeit
         self.now = time.time()
         self.mapping: dict[str, str] = {}  # Pfad im Container -> Pfad auf Platte
         self.renamed: list[tuple[str, str]] = []
@@ -2134,15 +2241,15 @@ class _NameGuard:
             self.renamed.append((original, name))
         if first_call:
             self.count += 1
-            if (self.want_xattrs or self.want_acls) and not member.issym():
-                attributes = {
+            if member.isdir():
+                self.folders[name] = member.mtime
+            if self.want_xattrs or self.want_acls:
+                self.attributes[name] = {} if member.issym() else {
                     key[len(XATTR_PREFIX):]: value.encode("utf-8", "surrogateescape")
                     for key, value in member.pax_headers.items()
                     if key.startswith(XATTR_PREFIX)
                     and _wanted_xattr(key[len(XATTR_PREFIX):], self.want_xattrs, self.want_acls)
                 }
-                if attributes:
-                    self.xattrs.append((name, attributes))
         if member.issym() or member.islnk():
             self._make_link(member, original)
             return None  # angelegt – tarfile überspringt den Eintrag
@@ -2176,8 +2283,13 @@ class _NameGuard:
         path = self._target(member.name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if member.issym():
+            # Windows folgt keinem Ziel mit "/" und unterscheidet Links auf Dateien und auf Ordner
+            linkname = member.linkname.replace("/", "\\") if self.windows else member.linkname
+            folder = self.windows and os.path.isdir(os.path.join(os.path.dirname(path), linkname))
             try:
-                os.symlink(member.linkname, path)
+                os.symlink(linkname, path, target_is_directory=folder)
+                if self.windows and not folder:
+                    self._file_links.append((path, linkname))
             except OSError:
                 self._failed_symlinks.append((member.name, member.linkname, original))
             return
@@ -2196,9 +2308,32 @@ class _NameGuard:
             shutil.copy2(source, path)
             self._hardlink_copies.append(member.name)
 
+    def _relink_folders(self) -> None:
+        """Windows: Kam der Ordner erst nach dem Link, ist der ein Link auf eine Datei und führt
+        nirgends hin – neu anlegen. Mehrere Durchgänge für Links auf Links."""
+        found = True
+        while found:
+            found = [link for link in self._file_links if os.path.isdir(os.path.join(os.path.dirname(link[0]), link[1]))]
+            for path, linkname in found:
+                os.unlink(path)
+                os.symlink(linkname, path, target_is_directory=True)
+                self._file_links.remove((path, linkname))
+
+    def restore_times(self) -> None:
+        """Ordnerzeiten noch einmal setzen: Was erst nach dem Ordner hineinkam oder wieder verschwand
+        (Kopien statt Links, einzeln Gerettetes), hatte sie auf "jetzt" gestellt."""
+        for name, mtime in self.folders.items():
+            target = self._target(name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                try:
+                    os.utime(target, (mtime, mtime))
+                except OSError:
+                    pass  # wie tarfile: Die Zeit ist kein Grund, den Inhalt zu verweigern
+
     def finish(self) -> list[str]:
         """Nach dem Entpacken: Symlinks, die sich nicht anlegen ließen, durch eine Kopie
         ihres Ziels ersetzen (nur Dateien im Container). Gibt Hinweise zurück."""
+        self._relink_folders()
         root = os.path.realpath(self.root)
         copied: list[str] = []
         for name, linkname, original in self._failed_symlinks:
@@ -2240,6 +2375,7 @@ class UpgradeResult:
     size: int
 
 
+@locking.exclusively
 def upgrade(
     container: str | os.PathLike[str],
     credentials: Unlock,
@@ -2437,7 +2573,18 @@ def _salvage_stream(op: _Opened, staging: Path, guard: _NameGuard, result: Salva
         result.notes.append(f"Alle Dateien gerettet, aber das Containerende ist beschädigt: {_reason(e)}")
 
 
+def _refused_link(error: BaseException) -> tarfile.TarInfo | None:
+    """Der Link, dessentwegen der data-Filter abgelehnt hat (sonst None)."""
+    return error.tarinfo if isinstance(error, (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError)) else None
+
+
 def _reason(error: BaseException) -> str:
+    if (link := _refused_link(error)) is not None:  # tarfile meldet englisch und mit dem Pfad im Staging-Ordner
+        return f"'{link.name}' ist ein Link nach außen (-> {link.linkname})"
+    if isinstance(error, (tarfile.AbsolutePathError, tarfile.OutsideDestinationError)):
+        return f"'{error.tarinfo.name}' läge außerhalb des Zielordners"
+    if isinstance(error, tarfile.SpecialFileError):
+        return f"'{error.tarinfo.name}' ist eine Gerätedatei, FIFO o. Ä."
     return str(error) or type(error).__name__
 
 
@@ -2511,6 +2658,7 @@ def _salvage_op(op: _Opened, staging: Path, rename: bool, result: SalvageResult,
     else:
         _salvage_stream(op, staging, guard, result, progress)
     result.notes += [label + note for note in guard.finish()]
+    guard.restore_times()
     # Links entstehen erst zum Schluss oder gar nicht: Was fehlt, ist nicht gerettet
     absent = {name: linkname for name, linkname in guard.missing}
     result.recovered[before:] = [name for name in result.recovered[before:]
@@ -2642,8 +2790,9 @@ def diff(
             result.changes.append(DiffEntry(name, DIFF_TYPE, f"{_KIND_WORDS.get(entry.kind, entry.kind)} → "
                                                              f"{_KIND_WORDS.get(kind, kind)}"))
         elif kind == "l":
-            target = os.readlink(path)
-            if target != entry.link:
+            target = _slashes(os.readlink(path))
+            # tarfile vereinfacht Ziele beim Entpacken ("./x" -> "x") – das ist keine Änderung
+            if posixpath.normpath(target) != posixpath.normpath(entry.link or ""):
                 result.changes.append(DiffEntry(name, DIFF_LINK, f"{entry.link} → {target}"))
             else:
                 result.unchanged += 1
@@ -2711,6 +2860,7 @@ class AppendResult:
     skipped: list[str] = field(default_factory=list)  # FIFOs, Sockets, Geräte (wie Plan.skipped)
     excluded: int = 0
     issues: list[portability.Issue] = field(default_factory=list)
+    outside_links: list[str] = field(default_factory=list)  # wie Plan.outside_links
 
 
 def _without_container(sources: Sequence[str | os.PathLike[str]], path: Path) -> list:
@@ -2733,6 +2883,7 @@ def _refuse_collisions(present: list[Entry], incoming: list) -> None:
                            f"{issues[0].path} mit {issues[0].other} (Groß-/Kleinschreibung oder Unicode-Form).")
 
 
+@locking.exclusively
 def append(
     container: str | os.PathLike[str],
     sources: Sequence[str | os.PathLike[str]] | Plan,
@@ -2779,6 +2930,7 @@ def append(
     entries = [e for e in plan.entries if not excluder(e[0], e[2]) and e[0] != journal]
     parent = journal.parent
 
+    before = os.stat(path)
     # Das Segment geht ungepuffert in die Datei: Ist der Datenträger voll, scheitert sonst noch das
     # Leeren des Puffers – vor dem Kürzen, und der Container bliebe halb beschrieben zurück.
     with open(path, "r+b") as f, open(path, "r+b", buffering=0) as raw:
@@ -2810,6 +2962,8 @@ def append(
         flags = v2.FLAG_INDEX | (v2.FLAG_SIGNED if sign_with is not None else 0)
         view = _SegmentView(len(table), v2.PAYLOAD_TAR, compression, flags, nonce, size_before)
 
+        if not _unchanged(path, before) or _interrupted(path, header, f, size_before):  # siehe _rewrite_header
+            raise Tres0rError(f"{path} {CHANGED}")
         segments.write_journal(path, size_before, None if header.segmented else header.to_bytes(),
                                header.stream_nonce)
         volumes.fsync_dir(parent)
@@ -2849,7 +3003,7 @@ def append(
     volumes.fsync_dir(parent)
     return AppendResult(path=path, segment=len(table) - 1, entries=len(entries), size=size_after,
                         added=size_after - size_before, skipped=list(plan.skipped), excluded=plan.excluded,
-                        issues=list(plan.issues))
+                        issues=list(plan.issues), outside_links=list(plan.outside_links))
 
 
 @dataclass
@@ -2876,6 +3030,7 @@ def _state_before(f, header: v2.HeaderV2, dek: bytes, journal: dict, total: int)
         return None
 
 
+@locking.exclusively
 def repair(container: str | os.PathLike[str], credentials: Unlock) -> RepairResult:
     """Nach einem unterbrochenen Anhängen oder Ersetzen einen gültigen Stand herstellen.
 

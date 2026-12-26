@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 
 from . import passgen, rng
 from .errors import Tres0rError, WrongPassword
+from .portability import read_text
 
 PUB_PREFIX = "tres0r-pub-"
 SECRET_PREFIX = "TRES0R-SECRET-"
@@ -229,7 +230,7 @@ def protect_identity_file(path: str | os.PathLike[str], passphrase: str, params=
         path = os.path.realpath(path)
     if is_protected(path):
         raise Tres0rError(f"{path} ist bereits geschützt.")
-    text = Path(path).read_text(encoding="utf-8-sig")
+    text = read_text(path)
     _parse_key_text(text, str(path))  # nur gültige Identitätsdateien verschlüsseln
     data = _encrypt_text(text, passphrase, params or LEVELS["stark"])
     with container._atomic_output(Path(path), overwrite=True, plain=True) as out:  # kein Backup-Container
@@ -304,7 +305,7 @@ def load_signing_keys(path: str | os.PathLike[str], passphrase: Passphrase = Non
 
 
 def _public_lines(path: str | os.PathLike[str]) -> list[str]:
-    text = Path(path).read_text(encoding="utf-8-sig")
+    text = read_text(path)
     return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 

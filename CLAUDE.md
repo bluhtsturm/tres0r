@@ -22,6 +22,7 @@ lehnt PyPI als zu ähnlich zu `tresor` ab) – Import und Befehl bleiben `tres0r
 | `payload.py` | Blockrahmung, zstd-Frames, Index, wahlfreier Zugriff, `Prefetcher` |
 | `segments.py` | angehängte Segmente: Tabelle am Ende, Journal, `Window` |
 | `volumes.py` | `--split` (Teilesätze lesen/schreiben) |
+| `locking.py` | Sperre gegen gleichzeitiges Ändern (`.NAME.tres0r-lock`) |
 | `sign.py`, `keys.py`, `shamir.py`, `hwtoken.py` | Signaturen, Schlüssel/Identitäten/Keyfiles, Schwellwert (GF(2⁸)), FIDO2 (hmac-secret) |
 | `kdf.py`, `workers.py`, `progress.py` | Argon2-Stufen und `calibrate`, Hash-Worker/Threads, Fortschritt + `CancelToken` |
 | `mount.py` | FUSE (`ContainerFS` ohne FUSE testbar) |
@@ -88,8 +89,10 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   vereinfacht, kein `ALLOW_MISSING`) → `uv venv -p 3.12.10`.
 * **stdin:** `sys.stdin.readline()` puffert bis zu 8 KiB – liefert stdin Daten, darf kein
   Passwort von dort kommen (`cli._stdin_is_data`), sonst fehlen sie still.
+* **Textdateien des Benutzers** über `portability.read_text` lesen – sonst fehlt bei falscher Kodierung der
+  Dateiname in der Meldung.
 * **Namen anzeigen:** Dateinamen dürfen ESC und Zeilenumbrüche enthalten, Rich/Textual reichen
-  sie roh durch → CLI `printable`, TUI `_name`/`escape` (das eigene aus `tui.py`, nicht Richs).
+  sie roh durch → CLI und GUI `printable` (Tooltips zusätzlich `html.escape`), TUI `_name`/`escape` (das eigene aus `tui.py`, nicht Richs).
 * **Journal (`segments.read_journal`)** immer mit `header` lesen: Ohne ihn gilt ein
   liegengebliebenes Journal auch für einen neuen Container gleichen Namens.
 * **Teilesätze (`volumes.py`):** Die Endung beweist nichts – „Bericht.2024“ neben „Bericht“ ist
@@ -99,6 +102,12 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   Fingerabdruck es kennt (`_Swap.state`); sonst ersetzte ein altes Journal etwas Neueres.
 * **`_atomic_output`:** Entsteht kein Container (Entschlüsseltes, Identitäten), `plain=True` – sonst
   gelten die Regeln für Teilesätze, und Nachbardateien geraten in Gefahr.
+* **Gleichzeitig ändern:** Jede Funktion, die einen vorhandenen Container ändert, braucht
+  `@locking.exclusively` bzw. `with locking.exclusive(…)` um *alles* vom Lesen des Kopfs bis zum Ersetzen –
+  dazwischen liegen Sekunden Argon2. Nicht verschachteln (sperrt sich selbst aus). Zweite Sicherung ohne
+  Sperre: `_unchanged`/Kopfvergleich vor dem Speichern (`CHANGED`).
+* **ACLs/Attribute** erst setzen, wenn alles zusammengeführt ist (innen zuerst, ACLs zuletzt); Ordner ohne
+  Schreibrecht verschiebt nur `_move`. Als root fällt davon nichts auf → als gewöhnlicher Benutzer testen.
 * **Quellen:** Ausdrücklich Gewähltes nie still auslassen (`_refuse_output_as_source`). Fehlendes im
   Backup ist schlimmer als ein Abbruch – auch bei Lesefehlern von Attributen.
 * **An Ort und Stelle ändern:** `_real_file` (Symlinks!) und `_rewrite_header`/`_atomic_output`
@@ -176,6 +185,9 @@ mit eigenem Index, Prüfung auf hängende Threads nach jedem Test),
   Teilesatzes per monkeypatch, nicht mit einem echten Windows-Programm, das eine Datei offen hält.
 * 1.3.4: Stromausfall beim Austausch eines Teilesatzes ist simuliert (Abbruch an jeder Stelle,
   dazu gut 700 echte Prozesse mit SIGKILL unter Linux), nicht mit echtem Stromausfall geprüft.
+* Unveröffentlicht (Durchgang nach 1.3.4): nur automatisch getestet, das gleichzeitige Ändern mit echten
+  Prozessen (Linux, einige Hundert Läufe). Nicht geprüft: Netzlaufwerke (NFS/SMB) mit und ohne Sperren,
+  Drag & Drop auf einem echten Desktop, der Lesefehler in `mount` (simuliert).
 * GUI auf echten Desktops: Julian hat sie von Hand ausprobiert – 1.0 unter Debian 13
   (seine Befunde → 1.1.0) und 1.0.1 von PyPI unter Windows Server 2025, beides lief.
   Nicht gezielt geprüft: X11/Wayland, Themes, HiDPI, Drag & Drop, Dateidialoge.
